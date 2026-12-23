@@ -1,0 +1,753 @@
+import os
+import sys
+import sqlite3
+import re
+import hashlib
+from datetime import datetime
+
+if getattr(sys, "frozen", False):
+    PASTA_BASE = os.path.dirname(sys.executable)
+else:
+    PASTA_BASE = os.path.dirname(os.path.abspath(__file__))
+
+CAMINHO_BANCO = os.path.join(PASTA_BASE, "auditor_fiscal.db")
+
+def conectar():
+    conn = sqlite3.connect(CAMINHO_BANCO, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    return conn
+
+def limpar_numeros(texto):
+    return re.sub(r'\D', '', texto or '')
+
+def agora_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def gerar_hash_senha(senha):
+    return hashlib.sha256(senha.encode('utf-8')).hexdigest()
+
+def inicializar_banco():
+    conn = conectar()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS usuarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nome TEXT NOT NULL,
+        login TEXT UNIQUE NOT NULL,
+        senha_hash TEXT NOT NULL,
+        ativo INTEGER DEFAULT 1
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS empresas (
+        codigo_interno INTEGER PRIMARY KEY,
+        cnpj TEXT UNIQUE NOT NULL,
+        inscricao_estadual TEXT,
+        razao_social TEXT NOT NULL,
+        nome_fantasia TEXT,
+        uf TEXT NOT NULL,
+        regime_tributario TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS participantes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_cnpj TEXT NOT NULL,
+        codigo_participante TEXT,
+        cnpj_cpf TEXT NOT NULL,
+        nome TEXT,
+        uf TEXT,
+        ie TEXT,
+        UNIQUE(empresa_cnpj, cnpj_cpf)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS produtos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_cnpj TEXT NOT NULL,
+        participante_cnpj TEXT NOT NULL,
+        codigo_produto TEXT NOT NULL,
+        descricao TEXT,
+        ncm TEXT,
+        finalidade TEXT DEFAULT 'REVENDA',
+        UNIQUE(empresa_cnpj, participante_cnpj, codigo_produto)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS notas_fiscais (
+        chave_acesso TEXT PRIMARY KEY,
+        empresa_cnpj TEXT NOT NULL,
+        tipo_operacao TEXT NOT NULL,
+        modelo TEXT,
+        numero TEXT,
+        serie TEXT,
+        data_emissao TEXT,
+        participante_cnpj TEXT,
+        valor_total REAL,
+        usuario_importacao_id INTEGER NOT NULL,
+        data_importacao TEXT NOT NULL,
+        usuario_alteracao_id INTEGER,
+        data_alteracao TEXT,
+        FOREIGN KEY (usuario_importacao_id) REFERENCES usuarios(id),
+        FOREIGN KEY (usuario_alteracao_id) REFERENCES usuarios(id)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS notas_itens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chave_acesso TEXT NOT NULL,
+        num_item INTEGER,
+        codigo_produto TEXT,
+        cfop_xml TEXT,
+        cfop_escriturado TEXT,
+        cst_icms TEXT,
+        v_prod REAL,
+        v_bc_icms REAL,
+        p_icms REAL,
+        v_icms REAL,
+        cst_pis TEXT,
+        v_pis REAL,
+        cst_cofins TEXT,
+        v_cofins REAL,
+        usuario_importacao_id INTEGER NOT NULL,
+        data_importacao TEXT NOT NULL,
+        usuario_alteracao_id INTEGER,
+        data_alteracao TEXT,
+        FOREIGN KEY (chave_acesso) REFERENCES notas_fiscais(chave_acesso),
+        FOREIGN KEY (usuario_importacao_id) REFERENCES usuarios(id),
+        FOREIGN KEY (usuario_alteracao_id) REFERENCES usuarios(id)
+    )
+    """)
+    for ddl in (
+        "ALTER TABLE notas_fiscais ADD COLUMN cod_sit TEXT DEFAULT '00'",
+        "ALTER TABLE notas_itens ADD COLUMN quantidade REAL DEFAULT 1.0",
+    ):
+        try:
+            cursor.execute(ddl)
+        except sqlite3.OperationalError:
+            pass
+            cursor.execute("""
+    CREATE TABLE IF NOT EXISTS apuracoes_mensais (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_cnpj TEXT NOT NULL,
+        competencia TEXT NOT NULL,
+        tributo TEXT NOT NULL,
+        saldo_credor_anterior REAL DEFAULT 0.0,
+        debitos_apurados REAL DEFAULT 0.0,
+        creditos_apurados REAL DEFAULT 0.0,
+        outros_debitos REAL DEFAULT 0.0,
+        outros_creditos REAL DEFAULT 0.0,
+        deducoes REAL DEFAULT 0.0,
+        valor_a_recolher REAL DEFAULT 0.0,
+        saldo_credor_transportar REAL DEFAULT 0.0,
+        valor_cofins_recolher REAL DEFAULT 0.0,
+        saldo_credor_cofins_transp REAL DEFAULT 0.0,
+        status TEXT DEFAULT 'ABERTO',
+        usuario_fechamento_id INTEGER,
+        data_fechamento TEXT,
+        UNIQUE(empresa_cnpj, competencia, tributo)
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS apuracoes_ajustes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_cnpj TEXT NOT NULL,
+        competencia TEXT NOT NULL,
+        tributo TEXT NOT NULL,
+        tipo_ajuste TEXT NOT NULL,
+        codigo_ajuste TEXT,
+        descricao TEXT NOT NULL,
+        valor REAL NOT NULL,
+        usuario_id INTEGER,
+        data_lancamento TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS regras_fiscais_sp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        categoria TEXT NOT NULL,
+        palavras_chave TEXT NOT NULL,
+        excecoes_palavras TEXT DEFAULT '',
+        ncm_sugerido TEXT,
+        cest_sugerido TEXT DEFAULT '',
+        cst_icms_normal TEXT,
+        csosn_simples TEXT,
+        aliq_icms_saida REAL DEFAULT 0.0,
+        cfop_saida_sp TEXT,
+        cbenef_sp TEXT DEFAULT '',
+        cst_pis_saida TEXT DEFAULT '01',
+        cst_cofins_saida TEXT DEFAULT '01',
+        observacao_legal TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS historico_aprendizado (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        termo_normalizado TEXT UNIQUE NOT NULL,
+        ncm_validado TEXT,
+        cest_validado TEXT,
+        cst_icms_validado TEXT,
+        aliq_icms_validada REAL,
+        cfop_validado TEXT,
+        cbenef_validado TEXT,
+        cst_pis_validado TEXT,
+        cst_cofins_validado TEXT,
+        usuario_id INTEGER,
+        data_validacao TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS saneamento_itens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_cnpj TEXT NOT NULL,
+        codigo_produto TEXT,
+        descricao_original TEXT NOT NULL,
+        ncm_original TEXT,
+        ncm_corrigido TEXT,
+        cest TEXT,
+        cst_icms TEXT,
+        aliq_icms REAL DEFAULT 0.0,
+        cfop_saida TEXT,
+        cbenef TEXT,
+        cst_pis TEXT,
+        cst_cofins TEXT,
+        status_auditoria TEXT, -- 'MEMORIA_OK', 'AUTO_OK', 'REVISAR', 'VALIDADO_MANUAL'
+        observacao TEXT,
+        dados_originais_json TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS sistema_sincronia (
+        chave TEXT PRIMARY KEY,
+        versao INTEGER DEFAULT 1,
+        ultima_alteracao TEXT
+    )
+    """)
+    cursor.execute("INSERT OR IGNORE INTO sistema_sincronia (chave, versao, ultima_alteracao) VALUES ('GLOBAL', 1, '')")
+
+
+    conn.commit()
+    conn.close()
+
+def cadastrar_usuario(nome, login, senha):
+    inicializar_banco()
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+        INSERT INTO usuarios (nome, login, senha_hash)
+        VALUES (?, ?, ?)
+        """, (nome.strip(), login.strip().lower(), gerar_hash_senha(senha)))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        pass
+    finally:
+        conn.close()
+
+def autenticar_usuario(login, senha):
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("""
+    SELECT id, nome, login FROM usuarios
+    WHERE login = ? AND senha_hash = ? AND ativo = 1
+    """, (login.strip().lower(), gerar_hash_senha(senha)))
+    user = cursor.fetchone()
+    conn.close()
+
+    if not user:
+        raise PermissionError("ACESSO NEGADO: Usuário ou senha inválidos!")
+    return dict(user)
+
+def validar_usuario_ativo(usuario_id):
+    if not usuario_id:
+        raise PermissionError("BLOQUEADO: Nenhum usuário logado para registrar auditoria!")
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, nome, login FROM usuarios WHERE id = ? AND ativo = 1", (int(usuario_id),))
+    user = cursor.fetchone()
+    conn.close()
+    if not user:
+        raise PermissionError(f"BLOQUEADO: Usuário ID [{usuario_id}] inválido ou inativo!")
+    return dict(user)
+
+def cadastrar_empresa(codigo_interno, cnpj, razao_social, nome_fantasia="", inscricao_estadual="", uf="SP", regime="Lucro Presumido"):
+    inicializar_banco()
+    cod = int(codigo_interno)
+    cnpj_limpo = limpar_numeros(cnpj)
+    ie_limpa = limpar_numeros(inscricao_estadual)
+
+    if len(cnpj_limpo) != 14:
+        raise ValueError("CNPJ inválido! Deve conter 14 dígitos.")
+
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        existente = cursor.execute(
+            "SELECT codigo_interno FROM empresas WHERE codigo_interno = ?",
+            (cod,),
+        ).fetchone()
+
+        if existente:
+            cursor.execute(
+                """
+                UPDATE empresas
+                SET cnpj = ?, inscricao_estadual = ?, razao_social = ?,
+                    nome_fantasia = ?, uf = ?, regime_tributario = ?
+                WHERE codigo_interno = ?
+                """,
+                (cnpj_limpo, ie_limpa, razao_social.strip().upper(), nome_fantasia.strip().upper(), uf.strip().upper(), regime, cod),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO empresas (codigo_interno, cnpj, inscricao_estadual, razao_social, nome_fantasia, uf, regime_tributario)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (cod, cnpj_limpo, ie_limpa, razao_social.strip().upper(), nome_fantasia.strip().upper(), uf.strip().upper(), regime),
+            )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        raise ValueError(f"CNPJ {cnpj_limpo} já pertence a outra empresa.")
+    finally:
+        conn.close()
+
+def obter_empresa_ativa(codigo_interno):
+    if not codigo_interno:
+        raise ValueError("BLOQUEADO: Nenhuma empresa marcada!")
+    conn = conectar()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM empresas WHERE codigo_interno = ?", (int(codigo_interno),))
+    empresa = cursor.fetchone()
+    conn.close()
+    if not empresa:
+        raise ValueError(f"BLOQUEADO: Empresa código [{codigo_interno}] não encontrada!")
+    return dict(empresa)
+
+def alterar_item_nota(
+    item_id, usuario_id,
+    novo_cfop=None, novo_cst_icms=None, nova_bc_icms=None, nova_aliq_icms=None, novo_v_icms=None,
+    novo_cst_pis=None, novo_v_pis=None, novo_cst_cofins=None, novo_v_cofins=None, novo_v_prod=None,
+    nova_qtd=None,
+):
+    validar_usuario_ativo(usuario_id)
+    agora = agora_str()
+
+    conn = conectar()
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT * FROM notas_itens WHERE id = ?", (item_id,))
+    item = cursor.fetchone()
+    if not item:
+        conn.close()
+        raise ValueError(f"Item ID {item_id} não encontrado.")
+
+    cfop_final = novo_cfop if novo_cfop is not None else item["cfop_escriturado"]
+    cst_icms_final = novo_cst_icms if novo_cst_icms is not None else item["cst_icms"]
+    qtd_final = nova_qtd if nova_qtd is not None else (
+        item["quantidade"] if "quantidade" in item.keys() and item["quantidade"] is not None else 1.0
+    )
+    v_prod_final = novo_v_prod if novo_v_prod is not None else item["v_prod"]
+    bc_icms_final = nova_bc_icms if nova_bc_icms is not None else item["v_bc_icms"]
+    aliq_icms_final = nova_aliq_icms if nova_aliq_icms is not None else item["p_icms"]
+    v_icms_final = novo_v_icms if novo_v_icms is not None else item["v_icms"]
+    cst_pis_final = novo_cst_pis if novo_cst_pis is not None else item["cst_pis"]
+    v_pis_final = novo_v_pis if novo_v_pis is not None else item["v_pis"]
+    cst_cof_final = novo_cst_cofins if novo_cst_cofins is not None else item["cst_cofins"]
+    v_cof_final = novo_v_cofins if novo_v_cofins is not None else item["v_cofins"]
+
+    cursor.execute(
+        """
+        UPDATE notas_itens
+        SET cfop_escriturado = ?, cst_icms = ?, quantidade = ?, v_prod = ?,
+            v_bc_icms = ?, p_icms = ?, v_icms = ?,
+            cst_pis = ?, v_pis = ?, cst_cofins = ?, v_cofins = ?,
+            usuario_alteracao_id = ?, data_alteracao = ?
+        WHERE id = ?
+        """,
+        (
+            cfop_final, cst_icms_final, qtd_final, v_prod_final,
+            bc_icms_final, aliq_icms_final, v_icms_final,
+            cst_pis_final, v_pis_final, cst_cof_final, v_cof_final,
+            usuario_id, agora, item_id,
+        ),
+    )
+
+    _recalcular_total_nf(cursor, item["chave_acesso"], usuario_id, agora)
+    conn.commit()
+    conn.close()
+
+SITUACOES_NF = {
+    "00 - Regular": "00",
+    "01 - Extemporâneo regular": "01",
+    "02 - Cancelado": "02",
+    "03 - Cancelado extemporâneo": "03",
+    "04 - NF-e denegada": "04",
+    "05 - Numeração inutilizada": "05",
+    "06 - Complementar": "06",
+    "08 - Regime especial": "08",
+}
+
+def criar_nota_manual(empresa_cnpj, usuario_id, tipo_operacao, modelo, numero, serie, data_emissao, participante_cnpj, chave_acesso="", cod_sit="00"):
+    validar_usuario_ativo(usuario_id)
+    agora = agora_str()
+    emp_limpo = limpar_numeros(empresa_cnpj)
+    part_limpo = limpar_numeros(participante_cnpj)
+    chave_limpa = limpar_numeros(chave_acesso)
+    if chave_limpa and len(chave_limpa) != 44:
+        raise ValueError("A Chave Eletrônica deve conter exatamente 44 dígitos numéricos.")
+    if not chave_limpa:
+        base_43 = f"{emp_limpo}{modelo.zfill(2)}{str(serie).zfill(3)}{str(numero).zfill(9)}1{agora.replace('-', '').replace(':', '').replace(' ', '')}"[:43].ljust(43, "0")
+    chave_limpa = base_43 + "0"
+
+    conn = conectar()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO notas_fiscais (
+            chave_acesso, empresa_cnpj, tipo_operacao, modelo, numero, serie,
+            data_emissao, participante_cnpj, valor_total, cod_sit,
+            usuario_importacao_id, data_importacao, usuario_alteracao_id, data_alteracao
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, NULL, NULL)
+        """,
+        (chave_limpa, emp_limpo, tipo_operacao, modelo, str(numero).strip(), str(serie).strip(), data_emissao.strip(), part_limpo, cod_sit, usuario_id, agora),
+    )
+    if part_limpo:
+        cur.execute(
+            "INSERT OR IGNORE INTO participantes (empresa_cnpj, cnpj_cpf, nome) VALUES (?, ?, ?)",
+            (emp_limpo, part_limpo, f"PARTICIPANTE {part_limpo}"),
+        )
+    conn.commit()
+    conn.close()
+    return chave_limpa
+
+def atualizar_cabecalho_nota(
+    chave_acesso, usuario_id, participante_cnpj, cod_sit,
+    data_emissao=None, tipo_operacao=None, nova_chave=None,
+):
+    validar_usuario_ativo(usuario_id)
+    agora = agora_str()
+    part_limpo = limpar_numeros(participante_cnpj)
+
+    conn = conectar()
+    cur = conn.cursor()
+    nf = cur.execute(
+        "SELECT empresa_cnpj, data_emissao, tipo_operacao FROM notas_fiscais WHERE chave_acesso = ?",
+        (chave_acesso,),
+    ).fetchone()
+    if not nf:
+        conn.close()
+        raise ValueError("Nota fiscal não encontrada.")
+
+    dt_final = (data_emissao if data_emissao is not None else nf["data_emissao"]).strip()
+    if len(dt_final) != 10 or dt_final[4] != "-" or dt_final[7] != "-":
+        conn.close()
+        raise ValueError("Data inválida. Use AAAA-MM-DD.")
+
+    op_final = (tipo_operacao if tipo_operacao is not None else nf["tipo_operacao"]).strip().upper()
+    if op_final not in ("ENTRADA", "SAIDA"):
+        conn.close()
+        raise ValueError("Operação deve ser ENTRADA ou SAIDA.")
+
+    chave_final = chave_acesso
+    if nova_chave is not None and nova_chave.strip() and nova_chave.strip() != chave_acesso:
+        chave_candidata = limpar_numeros(nova_chave) or nova_chave.strip()
+        ja_existe = cur.execute("SELECT 1 FROM notas_fiscais WHERE chave_acesso = ?", (chave_candidata,)).fetchone()
+        if ja_existe:
+            conn.close()
+            raise ValueError(f"Já existe outra nota cadastrada com a chave {chave_candidata}.")
+        chave_final = chave_candidata
+
+    cur.execute(
+        """
+        UPDATE notas_fiscais
+        SET chave_acesso = ?, participante_cnpj = ?, cod_sit = ?, data_emissao = ?, tipo_operacao = ?,
+            usuario_alteracao_id = ?, data_alteracao = ?
+        WHERE chave_acesso = ?
+        """,
+        (chave_final, part_limpo, cod_sit, dt_final, op_final, usuario_id, agora, chave_acesso),
+    )
+
+    if chave_final != chave_acesso:
+        cur.execute("UPDATE notas_itens SET chave_acesso = ? WHERE chave_acesso = ?", (chave_final, chave_acesso))
+
+    if part_limpo:
+        cur.execute(
+            "INSERT OR IGNORE INTO participantes (empresa_cnpj, cnpj_cpf, nome) VALUES (?, ?, ?)",
+            (nf["empresa_cnpj"], part_limpo, f"PARTICIPANTE {part_limpo}"),
+        )
+
+    notificar_alteracao_banco(conn)
+    conn.commit()
+    conn.close()
+    return chave_final
+
+def _recalcular_total_nf(cur, chave_acesso, usuario_id, agora):
+    total = cur.execute(
+        "SELECT COALESCE(SUM(v_prod), 0) AS total FROM notas_itens WHERE chave_acesso = ?",
+        (chave_acesso,),
+    ).fetchone()["total"]
+    cur.execute(
+        "UPDATE notas_fiscais SET valor_total = ?, usuario_alteracao_id = ?, data_alteracao = ? WHERE chave_acesso = ?",
+        (total, usuario_id, agora, chave_acesso),
+    )
+
+def adicionar_item_nota(chave_acesso, usuario_id, codigo_produto, cfop, cst_icms, quantidade, v_prod, v_bc_icms, p_icms, v_icms, cst_pis="01", v_pis=0.0, cst_cofins="01", v_cofins=0.0):
+    validar_usuario_ativo(usuario_id)
+    agora = agora_str()
+    conn = conectar()
+    cur = conn.cursor()
+
+    prox = cur.execute(
+        "SELECT COALESCE(MAX(num_item), 0) + 1 AS prox FROM notas_itens WHERE chave_acesso = ?",
+        (chave_acesso,),
+    ).fetchone()["prox"]
+
+    cur.execute(
+        """
+        INSERT INTO notas_itens (
+            chave_acesso, num_item, codigo_produto, cfop_xml, cfop_escriturado,
+            cst_icms, quantidade, v_prod, v_bc_icms, p_icms, v_icms,
+            cst_pis, v_pis, cst_cofins, v_cofins,
+            usuario_importacao_id, data_importacao, usuario_alteracao_id, data_alteracao
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (chave_acesso, prox, codigo_produto.strip(), cfop.strip(), cfop.strip(), cst_icms.strip(), quantidade, v_prod, v_bc_icms, p_icms, v_icms, cst_pis.strip(), v_pis, cst_cofins.strip(), v_cofins, usuario_id, agora, usuario_id, agora),
+    )
+    _recalcular_total_nf(cur, chave_acesso, usuario_id, agora)
+    conn.commit()
+    conn.close()
+
+def excluir_item_nota(item_id, usuario_id):
+    validar_usuario_ativo(usuario_id)
+    agora = agora_str()
+    conn = conectar()
+    cur = conn.cursor()
+    row = cur.execute("SELECT chave_acesso FROM notas_itens WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        conn.close()
+        return
+    cur.execute("DELETE FROM notas_itens WHERE id = ?", (item_id,))
+    _recalcular_total_nf(cur, row["chave_acesso"], usuario_id, agora)
+    conn.commit()
+    conn.close()
+
+def excluir_nota_fiscal(chave_acesso, usuario_id):
+    validar_usuario_ativo(usuario_id)
+    conn = conectar()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM notas_itens WHERE chave_acesso = ?", (chave_acesso,))
+    cur.execute("DELETE FROM notas_fiscais WHERE chave_acesso = ?", (chave_acesso,))
+    conn.commit()
+    conn.close()
+
+CODIGOS_AJUSTE_ICMS_SP = {
+    "SP020710 - Crédito Outorgado (Art. 71 / Anexo III RICMS/SP)": ("OUTRO_CREDITO", "SP020710", "Crédito Outorgado - Artigo 71 / Anexo III RICMS/SP"),
+    "SP020718 - Crédito Outorgado Farinha de Trigo (Art. 22 Anexo III)": ("OUTRO_CREDITO", "SP020718", "Crédito Outorgado - Farinha de Trigo / Panificação"),
+    "SP020719 - Crédito Outorgado Leite / Laticínios": ("OUTRO_CREDITO", "SP020719", "Crédito Outorgado - Laticínios"),
+    "SP020799 - Outros Créditos (Art. 63 RICMS/SP)": ("OUTRO_CREDITO", "SP020799", "Outros Créditos Fiscais Diversos"),
+    "SP000299 - Outros Débitos (Estorno de Crédito / Diferencial)": ("OUTRO_DEBITO", "SP000299", "Outros Débitos Fiscais Diversos"),
+    "SP040099 - Deduções do Imposto Apurado (Incentivos)": ("DEDUCAO", "SP040099", "Dedução de Incentivo Fiscal"),
+}
+
+
+def _competencia_anterior(competencia_aaaa_mm):
+    ano, mes = map(int, competencia_aaaa_mm.split("-"))
+    if mes == 1:
+        return f"{ano - 1}-12"
+    return f"{ano}-{mes - 1:02d}"
+
+def obter_dados_apuracao_mensal(empresa_cnpj, competencia_aaaa_mm, tributo):
+    cnpj = limpar_numeros(empresa_cnpj)
+    comp_ant = _competencia_anterior(competencia_aaaa_mm)
+
+    conn = conectar()
+    cur = conn.cursor()
+
+    ant = cur.execute(
+        "SELECT saldo_credor_transportar, saldo_credor_cofins_transp FROM apuracoes_mensais WHERE empresa_cnpj = ? AND competencia = ? AND tributo = ?",
+        (cnpj, comp_ant, tributo),
+    ).fetchone()
+
+    saldo_ant_1 = float(ant["saldo_credor_transportar"]) if ant else 0.0
+    saldo_ant_2 = float(ant["saldo_credor_cofins_transp"]) if ant else 0.0
+
+    mov = cur.execute("""
+    SELECT
+        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_icms ELSE 0 END), 0) AS deb_icms,
+        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_icms ELSE 0 END), 0) AS cred_icms,
+        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_pis ELSE 0 END), 0) AS deb_pis,
+        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_pis ELSE 0 END), 0) AS cred_pis,
+        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_cofins ELSE 0 END), 0) AS deb_cofins,
+        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_cofins ELSE 0 END), 0) AS cred_cofins
+    FROM notas_itens it
+    JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+    WHERE nf.empresa_cnpj = ? AND substr(nf.data_emissao, 1, 7) = ?
+      AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+    """, (cnpj, competencia_aaaa_mm)).fetchone()
+
+    salvo = cur.execute(
+        "SELECT * FROM apuracoes_mensais WHERE empresa_cnpj = ? AND competencia = ? AND tributo = ?",
+        (cnpj, competencia_aaaa_mm, tributo),
+    ).fetchone()
+    conn.close()
+
+    return {
+        "salvo": dict(salvo) if salvo else None,
+        "saldo_ant_1": saldo_ant_1,
+        "saldo_ant_2": saldo_ant_2,
+        "mov": dict(mov),
+    }
+
+def salvar_fechamento_mensal(
+    empresa_cnpj, competencia_aaaa_mm, tributo, usuario_id,
+    saldo_credor_ant, debitos, creditos, outros_deb, outros_cred, deducoes,
+    recolher_1, transportar_1, recolher_2=0.0, transportar_2=0.0, status="FECHADO"
+):
+    validar_usuario_ativo(usuario_id)
+    agora = agora_str()
+    cnpj = limpar_numeros(empresa_cnpj)
+
+    conn = conectar()
+    cur = conn.cursor()
+    cur.execute("""
+    INSERT INTO apuracoes_mensais (
+        empresa_cnpj, competencia, tributo, saldo_credor_anterior,
+        debitos_apurados, creditos_apurados, outros_debitos, outros_creditos, deducoes,
+        valor_a_recolher, saldo_credor_transportar, valor_cofins_recolher, saldo_credor_cofins_transp,
+        status, usuario_fechamento_id, data_fechamento
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(empresa_cnpj, competencia, tributo) DO UPDATE SET
+        saldo_credor_anterior = excluded.saldo_credor_anterior,
+        debitos_apurados = excluded.debitos_apurados,
+        creditos_apurados = excluded.creditos_apurados,
+        outros_debitos = excluded.outros_debitos,
+        outros_creditos = excluded.outros_creditos,
+        deducoes = excluded.deducoes,
+        valor_a_recolher = excluded.valor_a_recolher,
+        saldo_credor_transportar = excluded.saldo_credor_transportar,
+        valor_cofins_recolher = excluded.valor_cofins_recolher,
+        saldo_credor_cofins_transp = excluded.saldo_credor_cofins_transp,
+        status = excluded.status,
+        usuario_fechamento_id = excluded.usuario_fechamento_id,
+        data_fechamento = excluded.data_fechamento
+    """, (
+        cnpj, competencia_aaaa_mm, tributo, saldo_credor_ant,
+        debitos, creditos, outros_deb, outros_cred, deducoes,
+        recolher_1, transportar_1, recolher_2, transportar_2,
+        status, usuario_id, agora
+    ))
+    conn.commit()
+    conn.close()
+
+def listar_ajustes_apuracao(empresa_cnpj, competencia_aaaa_mm, tributo="ICMS"):
+    cnpj = limpar_numeros(empresa_cnpj)
+    conn = conectar()
+    rows = conn.execute(
+        "SELECT * FROM apuracoes_ajustes WHERE empresa_cnpj = ? AND competencia = ? AND tributo = ? ORDER BY id DESC",
+        (cnpj, competencia_aaaa_mm, tributo),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def adicionar_ajuste_apuracao(empresa_cnpj, competencia_aaaa_mm, tributo, tipo_ajuste, codigo_ajuste, descricao, valor, usuario_id):
+    validar_usuario_ativo(usuario_id)
+    cnpj = limpar_numeros(empresa_cnpj)
+    agora = agora_str()
+    conn = conectar()
+    conn.execute(
+        """
+        INSERT INTO apuracoes_ajustes (
+            empresa_cnpj, competencia, tributo, tipo_ajuste, codigo_ajuste, descricao, valor, usuario_id, data_lancamento
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (cnpj, competencia_aaaa_mm, tributo, tipo_ajuste, codigo_ajuste.strip().upper(), descricao.strip(), float(valor), usuario_id, agora),
+    )
+    conn.commit()
+    conn.close()
+
+def excluir_ajuste_apuracao(ajuste_id, usuario_id):
+    validar_usuario_ativo(usuario_id)
+    conn = conectar()
+    conn.execute("DELETE FROM apuracoes_ajustes WHERE id = ?", (ajuste_id,))
+    conn.commit()
+    conn.close()
+
+def resumo_aliquotas_mes(empresa_cnpj, competencia_aaaa_mm):
+    cnpj = limpar_numeros(empresa_cnpj)
+    conn = conectar()
+    rows = conn.execute(
+        """
+        SELECT nf.tipo_operacao, it.p_icms, COUNT(it.id) AS qtd_itens,
+               SUM(it.v_prod) AS v_contabil, SUM(it.v_bc_icms) AS v_bc, SUM(it.v_icms) AS v_icms
+        FROM notas_itens it
+        JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+        WHERE nf.empresa_cnpj = ? AND substr(nf.data_emissao, 1, 7) = ?
+          AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+        GROUP BY nf.tipo_operacao, it.p_icms
+        ORDER BY nf.tipo_operacao, it.p_icms
+        """,
+        (cnpj, competencia_aaaa_mm),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def popular_regras_iniciais_sp(forcar_reset=False):
+    from regras_sp import MATRIZ_REGRAS_SP
+    conn = conectar()
+    cur = conn.cursor()
+
+    if not forcar_reset:
+        qtd = cur.execute("SELECT COUNT(*) FROM regras_fiscais_sp").fetchone()[0]
+        if qtd > 0:
+            conn.close()
+            return
+
+    cur.execute("DELETE FROM regras_fiscais_sp")
+    cur.executemany("""
+    INSERT INTO regras_fiscais_sp (
+        categoria, palavras_chave, excecoes_palavras, ncm_sugerido, cest_sugerido,
+        cst_icms_normal, csosn_simples, aliq_icms_saida, cfop_saida_sp, cbenef_sp,
+        cst_pis_saida, cst_cofins_saida, observacao_legal
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, MATRIZ_REGRAS_SP)
+
+    notificar_alteracao_banco(conn)
+    conn.commit()
+    conn.close()
+
+def notificar_alteracao_banco(conn=None):
+    """Incrementa o contador global para que outras janelas abertas atualizem na hora."""
+    fechar = False
+    if conn is None:
+        conn = conectar()
+        fechar = True
+    conn.execute(
+        "UPDATE sistema_sincronia SET versao = versao + 1, ultima_alteracao = ? WHERE chave = 'GLOBAL'",
+        (agora_str(),),
+    )
+    if fechar:
+        conn.commit()
+        conn.close()
+
+def obter_versao_banco():
+    try:
+        conn = conectar()
+        row = conn.execute("SELECT versao FROM sistema_sincronia WHERE chave = 'GLOBAL'").fetchone()
+        conn.close()
+        return int(row["versao"]) if row else 1
+    except Exception:
+        return 1

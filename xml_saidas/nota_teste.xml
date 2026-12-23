@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nfeProc xmlns="http://portalfiscal.inf.br" versao="4.00">
+  <NFe>
+    <infNFe Id="NFe35261200000000000100550010000001231000001234" versao="4.00">
+      <ide>
+        <nNF>123</nNF>
+        <dhEmi>2026-12-02T10:00:00-03:00</dhEmi>
+      </ide>
+      <det nItem="1">
+        <prod>
+          <xProd>PRODUTO TRIBUTADO A</xProd>
+          <CFOP>5102</CFOP>
+          <vProd>1000.00</vProd>
+        </prod>
+        <imposto>
+          <ICMS>
+            <ICMS00>
+              <CST>00</CST>
+              <vBC>1000.00</vBC>
+              <pICMS>18.00</pICMS>
+              <vICMS>180.00</vICMS>
+            </ICMS00>
+          </ICMS>
+          <PIS>
+            <PISAliq>
+              <CST>01</CST>
+              <vBC>1000.00</vBC>
+              <pPIS>1.65</pPIS>
+              <vPIS>16.50</vPIS>
+            </PISAliq>
+          </PIS>
+          <COFINS>
+            <COFINSAliq>
+              <CST>01</CST>
+              <vBC>1000.00</vBC>
+              <pCOFINS>7.60</pCOFINS>
+              <vCOFINS>76.00</vCOFINS>
+            </COFINSAliq>
+          </COFINS>
+        </imposto>
+      </det>
+      <det nItem="2">
+        <prod>
+          <xProd>PRODUTO COM ST B</xProd>
+          <CFOP>5405</CFOP>
+          <vProd>500.00</vProd>
+        </prod>
+        <imposto>
+          <ICMS>
+            <ICMS60>
+              <CST>60</CST>
+            </ICMS60>
+          </ICMS>
+          <PIS>
+            <PISNT>
+              <CST>04</CST>
+            </PISNT>
+          </PIS>
+          <COFINS>
+            <COFINSNT>
+              <CST>04</CST>
+            </COFINSNT>
+          </COFINS>
+        </imposto>
+      </det>
+    </infNFe>
+  </NFe>
+</nfeProc>
