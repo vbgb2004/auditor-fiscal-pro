@@ -20,6 +20,7 @@ from tela_relatorios import montar_tela_relatorios
 from tela_fechamento import montar_tela_fechamento
 from tela_saneamento import montar_tela_saneamento
 from tela_regras import montar_tela_regras
+from tela_produtor_rural import montar_tela_produtor_rural
 
 
 
@@ -141,6 +142,7 @@ class AuditorFiscalERP(ctk.CTk):
             ("notas", "🧾  Notas & Auditoria"),
             ("relatorios", "📈  Relatórios Fiscais"),
             ("fechamento", "🔒  Apurações Mensais"),
+            ("produtor_rural", "🌾  Produtor Rural SP"),
             ("saneamento", "🏷️  Saneamento Produtos"),
             ("regras", "📚  Matriz de Regras"),
             ("gerar_sped", "📤  Gerar Arquivos SPED"),
@@ -196,6 +198,7 @@ class AuditorFiscalERP(ctk.CTk):
             "apuracao": self._tela_apuracao,
             "importar": self._tela_importar,
             "notas": self._tela_notas,
+            "produtor_rural": lambda: montar_tela_produtor_rural(self.area_conteudo, self.empresa_ativa, self.combo_periodo.get()),
             "relatorios": lambda: montar_tela_relatorios(self.area_conteudo, self.empresa_ativa),
             "fechamento": lambda: montar_tela_fechamento(self.area_conteudo, self.empresa_ativa, self.usuario_logado, self.combo_periodo.get()),
             "saneamento": lambda: montar_tela_saneamento(self.area_conteudo, self.empresa_ativa, self.usuario_logado),

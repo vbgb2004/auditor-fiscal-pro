@@ -239,6 +239,14 @@ def inicializar_banco():
     """)
     cursor.execute("INSERT OR IGNORE INTO sistema_sincronia (chave, versao, ultima_alteracao) VALUES ('GLOBAL', 1, '')")
 
+    cols_part = [r[1] for r in cursor.execute("PRAGMA table_info(participantes)").fetchall()]
+    if "uf" not in cols_part:
+        cursor.execute("ALTER TABLE participantes ADD COLUMN uf TEXT DEFAULT ''")
+    if "cod_mun" not in cols_part:
+        cursor.execute("ALTER TABLE participantes ADD COLUMN cod_mun TEXT DEFAULT ''")
+    if "eh_produtor_rural_sp" not in cols_part:
+        cursor.execute("ALTER TABLE participantes ADD COLUMN eh_produtor_rural_sp INTEGER DEFAULT 0")
+
 
     conn.commit()
     conn.close()
@@ -751,3 +759,75 @@ def obter_versao_banco():
         return int(row["versao"]) if row else 1
     except Exception:
         return 1
+
+def listar_notas_produtor_rural(empresa_cnpj, competencia_aaaa_mm=None):
+    """
+    Lista notas de entrada de possíveis produtores rurais (CPF 11 dígitos ou CNPJ marcado como produtor rural).
+    Regra SP: Apenas CNPJ com UF='SP' pode ser ticado para o Registro 1400 do PVA.
+    """
+    cnpj = limpar_numeros(empresa_cnpj)
+    conn = conectar()
+
+    filtro_comp = ""
+    params = [cnpj]
+    if competencia_aaaa_mm and competencia_aaaa_mm != "Todas":
+        filtro_comp = " AND substr(nf.data_emissao, 1, 7) = ?"
+        params.append(competencia_aaaa_mm)
+
+    rows = conn.execute(
+        f"""
+        SELECT nf.chave_acesso, nf.numero AS nf_num, nf.data_emissao, nf.valor_total,
+               nf.participante_cnpj AS doc_emitente,
+               COALESCE(p.nome, 'PARTICIPANTE ' || nf.participante_cnpj) AS nome_emitente,
+               COALESCE(NULLIF(p.uf, ''), CASE WHEN substr(nf.chave_acesso, 1, 2) = '35' THEN 'SP' ELSE '' END) AS uf_emitente,
+               COALESCE(p.cod_mun, '') AS cod_mun,
+               COALESCE(p.eh_produtor_rural_sp, 0) AS eh_produtor_rural_sp
+        FROM notas_fiscais nf
+        LEFT JOIN participantes p ON p.cnpj_cpf = nf.participante_cnpj AND p.empresa_cnpj = nf.empresa_cnpj
+        WHERE nf.empresa_cnpj = ? AND nf.tipo_operacao = 'ENTRADA'
+          AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+          AND (
+              length(nf.participante_cnpj) = 11
+              OR COALESCE(p.eh_produtor_rural_sp, 0) = 1
+              OR UPPER(COALESCE(p.nome, '')) LIKE '%PRODUTOR%'
+              OR UPPER(COALESCE(p.nome, '')) LIKE '%FAZENDA%'
+              OR UPPER(COALESCE(p.nome, '')) LIKE '%SITIO%'
+              OR UPPER(COALESCE(p.nome, '')) LIKE '%CHACARA%'
+          )
+          {filtro_comp}
+        ORDER BY uf_emitente DESC, nf.data_emissao, nf.numero
+        """,
+        params,
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+def definir_produtor_rural_sp(empresa_cnpj, doc_participante, marcar_sp, uf="SP", cod_mun="", nome=""):
+    """Marca ou desmarca um CNPJ de SP como Produtor Rural para o Registro 1400 do PVA."""
+    emp = limpar_numeros(empresa_cnpj)
+    doc = limpar_numeros(doc_participante)
+    uf_limpa = str(uf or "").strip().upper()
+    mun_limpo = limpar_numeros(cod_mun)
+
+    if marcar_sp:
+        if len(doc) != 14:
+            raise ValueError("Em São Paulo, o Produtor Rural deve estar identificado com CNPJ (14 dígitos) para ir ao PVA.")
+        if uf_limpa != "SP":
+            raise ValueError("Apenas Produtores Rurais estabelecidos em SP (UF = SP) podem ser marcados para o Registro 1400 do PVA.")
+
+    conn = conectar()
+    cur = conn.cursor()
+    existe = cur.execute("SELECT id FROM participantes WHERE empresa_cnpj = ? AND cnpj_cpf = ?", (emp, doc)).fetchone()
+    if existe:
+        cur.execute(
+            "UPDATE participantes SET eh_produtor_rural_sp = ?, uf = ?, cod_mun = COALESCE(NULLIF(?, ''), cod_mun) WHERE id = ?",
+            (1 if marcar_sp else 0, uf_limpa, mun_limpo, existe["id"]),
+        )
+    else:
+        cur.execute(
+            "INSERT INTO participantes (empresa_cnpj, cnpj_cpf, nome, uf, cod_mun, eh_produtor_rural_sp) VALUES (?, ?, ?, ?, ?, ?)",
+            (emp, doc, nome or f"PRODUTOR {doc}", uf_limpa, mun_limpo, 1 if marcar_sp else 0),
+        )
+    notificar_alteracao_banco(conn)
+    conn.commit()
+    conn.close()

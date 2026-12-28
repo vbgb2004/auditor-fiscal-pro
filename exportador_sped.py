@@ -236,11 +236,35 @@ def gerar_efd_icms_ipi(codigo_empresa, competencia_aaaa_mm, caminho_saida, perfi
     bloco_h = ["|H001|1|", "|H990|2|"]
     bloco_k = ["|K001|1|", "|K990|2|"]
 
-    bloco_1 = [
-        "|1001|0|",
-        "|1010|N|N|N|N|N|N|N|N|N|N|N|N|N|",
-        "|1990|3|",
-    ]
+    conn_1400 = conectar()
+    prod_sp = conn_1400.execute("""
+    SELECT COALESCE(NULLIF(p.cod_mun, ''), '3549904') AS cod_mun_ibge,
+           SUM(nf.valor_total) AS valor_agregado
+    FROM notas_fiscais nf
+    JOIN participantes p ON p.cnpj_cpf = nf.participante_cnpj AND p.empresa_cnpj = nf.empresa_cnpj
+    WHERE nf.empresa_cnpj = ? AND nf.tipo_operacao = 'ENTRADA'
+      AND substr(nf.data_emissao, 1, 7) = ?
+      AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+      AND p.eh_produtor_rural_sp = 1 AND UPPER(p.uf) = 'SP' AND length(nf.participante_cnpj) = 14
+    GROUP BY cod_mun_ibge
+    """, (empresa["cnpj"], competencia_aaaa_mm)).fetchall()
+    conn_1400.close()
+
+    if prod_sp:
+        bloco_1 = [
+            "|1001|0|",
+            "|1010|N|N|N|N|S|N|N|N|N|N|N|N|N|",
+        ]
+        for pr_row in prod_sp:
+            bloco_1.append(f"|1400|01|{pr_row['cod_mun_ibge']}|{fmt_valor(pr_row['valor_agregado'])}|")
+        bloco_1.append(f"|1990|{len(bloco_1) + 1}|")
+    else:
+        bloco_1 = [
+            "|1001|0|",
+            "|1010|N|N|N|N|N|N|N|N|N|N|N|N|N|",
+            "|1990|3|",
+        ]
+
 
     conteudo_final = _montar_arquivo_sped_final(
         bloco_0 + bloco_b + bloco_c + bloco_d + bloco_e + bloco_g + bloco_h + bloco_k + bloco_1
