@@ -1,5 +1,8 @@
 from tkinter import ttk, messagebox
+from livro_apuracao import abrir_janela_impressao_apuracao
+
 import customtkinter as ctk
+
 from banco import (
     conectar, obter_dados_apuracao_mensal, salvar_fechamento_mensal,
     CODIGOS_AJUSTE_ICMS_SP, listar_ajustes_apuracao,
@@ -291,7 +294,23 @@ def montar_tela_fechamento(area_conteudo, empresa_ativa, usuario_logado, compete
         tot_ded = sum(a["valor"] for a in ajustes if a["tipo_ajuste"] == "DEDUCAO")
 
         for k in campos_icms:
+            campos_icms[k].configure(state="normal")
             campos_icms[k].delete(0, "end")
+
+        if dados.get("modo_das"):
+            for k in campos_icms:
+                campos_icms[k].insert(0, "0.00")
+                campos_icms[k].configure(state="disabled")
+            das = dados.get("das_info") or {}
+            rb = float(das.get("receita_bruta") or 0.0)
+            st_v = float(das.get("receita_st") or 0.0)
+            base_das = max(0.0, rb - st_v)
+            lbl_st_icms.configure(
+                text=f"📌 {dados.get('regime')} (DAS / PGDAS-D) | Receita Bruta: R$ {rb:,.2f} | (-) Receita ST (5405): R$ {st_v:,.2f} | (=) Base ICMS DAS: R$ {base_das:,.2f}",
+                text_color="#63b3ed",
+            )
+            recalcular_icms()
+            return
 
         campos_icms["deb"].insert(0, f"{mov['deb_icms']:.2f}")
         campos_icms["cred"].insert(0, f"{mov['cred_icms']:.2f}")
@@ -301,9 +320,9 @@ def montar_tela_fechamento(area_conteudo, empresa_ativa, usuario_logado, compete
         campos_icms["deducoes"].insert(0, f"{tot_ded:.2f}")
 
         if salvo and salvo["status"] == "FECHADO":
-            lbl_st_icms.configure(text=f"🔒 FECHADO por Usr [{salvo['usuario_fechamento_id']}] em {salvo['data_fechamento']}", text_color="#68d391")
+            lbl_st_icms.configure(text=f"🔒 FECHADO por Usr {salvo['usuario_fechamento_id']} em {salvo['data_fechamento']}", text_color="#68d391")
         else:
-            lbl_st_icms.configure(text="🔓 STATUS: ABERTO (Em conferência)", text_color="#f6ad55")
+            lbl_st_icms.configure(text=f"🔓 STATUS: ABERTO • Regime ICMS: {dados.get('regime')} (Débito x Crédito RPA)", text_color="#f6ad55")
 
         recalcular_icms()
 
@@ -324,6 +343,10 @@ def montar_tela_fechamento(area_conteudo, empresa_ativa, usuario_logado, compete
     btns_icms.grid(row=5, column=0, columnspan=4, pady=(0, 12))
     ctk.CTkButton(btns_icms, text="🔒 Fechar Mês ICMS", fg_color="#2f855a", width=180, command=lambda: gravar_icms("FECHADO")).pack(side="left", padx=8)
     ctk.CTkButton(btns_icms, text="🔓 Reabrir Mês ICMS", fg_color="#b7791f", width=180, command=lambda: gravar_icms("ABERTO")).pack(side="left", padx=8)
+    ctk.CTkButton(
+        btns_icms, text="🖨️ Visualizar / Imprimir Apuração", fg_color="#2b6cb0", width=220, height=34,
+        command=lambda: abrir_janela_impressao_apuracao(area_conteudo, empresa_ativa, competencia_ativa.get(), {}, {})
+    ).pack(side="left", padx=8)
 
     frm_pis = ctk.CTkFrame(tab_pis, fg_color="#1e2022", corner_radius=10)
     frm_pis.pack(fill="x", padx=8, pady=6)
@@ -377,21 +400,45 @@ def montar_tela_fechamento(area_conteudo, empresa_ativa, usuario_logado, compete
         dados = obter_dados_apuracao_mensal(empresa_ativa["cnpj"], comp, "PIS_COFINS")
         salvo = dados["salvo"]
         mov = dados["mov"]
+        regime_at = dados.get("regime", "Lucro Presumido")
 
         for k in campos_pis:
+            campos_pis[k].configure(state="normal")
             campos_pis[k].delete(0, "end")
 
+        if dados.get("modo_das"):
+            for k in campos_pis:
+                campos_pis[k].insert(0, "0.00")
+                campos_pis[k].configure(state="disabled")
+            das = dados.get("das_info") or {}
+            rb = float(das.get("receita_bruta") or 0.0)
+            mono_v = float(das.get("receita_mono") or 0.0)
+            base_das = max(0.0, rb - mono_v)
+            lbl_st_pis.configure(
+                text=f"📌 {regime_at} (DAS / PGDAS-D) | Receita Bruta: R$ {rb:,.2f} | (-) Monofásico/Zero (CST 04/06): R$ {mono_v:,.2f} | (=) Base PIS/COFINS DAS: R$ {base_das:,.2f}",
+                text_color="#63b3ed",
+            )
+            recalcular_pis()
+            return
+
         campos_pis["deb_pis"].insert(0, f"{mov['deb_pis']:.2f}")
+        campos_pis["cred_pis"].insert(0, f"{mov['cred_pis']:.2f}")
         campos_pis["deb_cof"].insert(0, f"{mov['deb_cofins']:.2f}")
-        campos_pis["cred_pis"].insert(0, f"{(mov['cred_pis'] if regime == 'Lucro Real' else 0.0):.2f}")
-        campos_pis["cred_cof"].insert(0, f"{(mov['cred_cofins'] if regime == 'Lucro Real' else 0.0):.2f}")
-        campos_pis["ret_pis"].insert(0, f"{(salvo['deducoes'] if salvo else 0.0):.2f}")
-        campos_pis["ret_cof"].insert(0, f"{(salvo['outros_creditos'] if salvo else 0.0):.2f}")
+        campos_pis["cred_cof"].insert(0, f"{mov['cred_cofins']:.2f}")
+        campos_pis["ret_pis"].insert(0, f"{(float(salvo.get('outras_deducoes') or salvo.get('deducoes') or 0.0) if salvo else 0.0):.2f}")
+        campos_pis["ret_cof"].insert(0, "0.00")
+
+        if regime_at == "Lucro Presumido":
+            campos_pis["cred_pis"].configure(state="disabled")
+            campos_pis["cred_cof"].configure(state="disabled")
+            aviso_reg = "Regime Cumulativo (0,65% PIS / 3,00% COFINS — Sem crédito nas entradas)"
+        else:
+            aviso_reg = "Regime Não Cumulativo (1,65% PIS / 7,60% COFINS — Com crédito nas entradas)"
 
         if salvo and salvo["status"] == "FECHADO":
-            lbl_st_pis.configure(text=f"Regime: {regime} | 🔒 FECHADO por Usr [{salvo['usuario_fechamento_id']}] em {salvo['data_fechamento']}", text_color="#68d391")
+            lbl_st_pis.configure(text=f"🔒 FECHADO por Usr {salvo['usuario_fechamento_id']} em {salvo['data_fechamento']}", text_color="#68d391")
         else:
-            lbl_st_pis.configure(text=f"Regime: {regime} | 🔓 STATUS: ABERTO", text_color="#f6ad55")
+            lbl_st_pis.configure(text=f"🔓 STATUS: ABERTO • {aviso_reg}", text_color="#f6ad55")
 
         recalcular_pis()
 
@@ -410,9 +457,15 @@ def montar_tela_fechamento(area_conteudo, empresa_ativa, usuario_logado, compete
         messagebox.showinfo("PIS/COFINS", f"Apuração de PIS/COFINS ({comp}) salva como {novo_status}!")
 
     btns_pis = ctk.CTkFrame(frm_pis, fg_color="transparent")
-    btns_pis.grid(row=5, column=0, columnspan=4, pady=(0, 12))
+    btns_pis.grid(row=5, column=0, columnspan=4, pady=(8, 12))
     ctk.CTkButton(btns_pis, text="🔒 Fechar Mês PIS/COFINS", fg_color="#6b46c1", width=200, command=lambda: gravar_pis("FECHADO")).pack(side="left", padx=8)
     ctk.CTkButton(btns_pis, text="🔓 Reabrir Mês PIS/COFINS", fg_color="#b7791f", width=200, command=lambda: gravar_pis("ABERTO")).pack(side="left", padx=8)
+    ctk.CTkButton(
+        btns_pis, text="🖨️ Visualizar / Imprimir Apuração", fg_color="#2b6cb0", width=220, height=34,
+        command=lambda: abrir_janela_impressao_apuracao(area_conteudo, empresa_ativa, competencia_ativa.get(), {}, {})
+    ).pack(side="left", padx=8)
+
+
 
     def carregar_tudo():
         lbl_comp_titulo.configure(text=f"Competência em Apuração: {competencia_ativa.get()}")

@@ -246,7 +246,20 @@ def inicializar_banco():
         cursor.execute("ALTER TABLE participantes ADD COLUMN cod_mun TEXT DEFAULT ''")
     if "eh_produtor_rural_sp" not in cols_part:
         cursor.execute("ALTER TABLE participantes ADD COLUMN eh_produtor_rural_sp INTEGER DEFAULT 0")
+    cols_emp = [r[1] for r in cursor.execute("PRAGMA table_info(empresas)").fetchall()]
+    for col_nova in ("endereco", "municipio", "cod_mun_ibge", "cnae_principal", "cnaes_secundarios", "situacao_cadastral", "porte_empresa", "socios"):
+        if col_nova not in cols_emp:
+            cursor.execute(f"ALTER TABLE empresas ADD COLUMN {col_nova} TEXT DEFAULT ''")
+        cols_san = [r[1] for r in cursor.execute("PRAGMA table_info(saneamento_itens)").fetchall()]
+    for col_s in (
+        "origem_sugerida", "aliq_nominal", "reducao_base_pct", "carga_efetiva",
+        "confianca_pct", "fontes_legais", "alertas_vigencia", "backup_anterior_json", "aprovado_por"
+    ):
+        if col_s not in cols_san:
+            cursor.execute(f"ALTER TABLE saneamento_itens ADD COLUMN {col_s} TEXT DEFAULT ''")
 
+
+    
 
     conn.commit()
     conn.close()
@@ -292,7 +305,11 @@ def validar_usuario_ativo(usuario_id):
         raise PermissionError(f"BLOQUEADO: Usuário ID [{usuario_id}] inválido ou inativo!")
     return dict(user)
 
-def cadastrar_empresa(codigo_interno, cnpj, razao_social, nome_fantasia="", inscricao_estadual="", uf="SP", regime="Lucro Presumido"):
+def cadastrar_empresa(
+    codigo_interno, cnpj, razao_social, nome_fantasia="", inscricao_estadual="",
+    uf="SP", regime="Lucro Presumido", endereco="", municipio="", cod_mun_ibge="",
+    cnae_principal="", cnaes_secundarios="", situacao_cadastral="", porte_empresa="", socios=""
+):
     inicializar_banco()
     cod = int(codigo_interno)
     cnpj_limpo = limpar_numeros(cnpj)
@@ -313,25 +330,40 @@ def cadastrar_empresa(codigo_interno, cnpj, razao_social, nome_fantasia="", insc
             cursor.execute(
                 """
                 UPDATE empresas
-                SET cnpj = ?, inscricao_estadual = ?, razao_social = ?,
-                    nome_fantasia = ?, uf = ?, regime_tributario = ?
+                SET cnpj = ?, razao_social = ?, nome_fantasia = ?, inscricao_estadual = ?,
+                    uf = ?, regime_tributario = ?, endereco = ?, municipio = ?, cod_mun_ibge = ?,
+                    cnae_principal = ?, cnaes_secundarios = ?, situacao_cadastral = ?,
+                    porte_empresa = ?, socios = ?
                 WHERE codigo_interno = ?
                 """,
-                (cnpj_limpo, ie_limpa, razao_social.strip().upper(), nome_fantasia.strip().upper(), uf.strip().upper(), regime, cod),
+                (
+                    cnpj_limpo, razao_social.strip().upper(), nome_fantasia.strip().upper(), ie_limpa,
+                    uf.strip().upper(), regime, endereco.strip().upper(), municipio.strip().upper(),
+                    str(cod_mun_ibge or ""), cnae_principal.strip(), cnaes_secundarios.strip(),
+                    situacao_cadastral.strip().upper(), porte_empresa.strip().upper(), socios.strip().upper(), cod
+                ),
             )
         else:
             cursor.execute(
                 """
-                INSERT INTO empresas (codigo_interno, cnpj, inscricao_estadual, razao_social, nome_fantasia, uf, regime_tributario)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO empresas (
+                    codigo_interno, cnpj, razao_social, nome_fantasia, inscricao_estadual,
+                    uf, regime_tributario, endereco, municipio, cod_mun_ibge,
+                    cnae_principal, cnaes_secundarios, situacao_cadastral, porte_empresa, socios
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (cod, cnpj_limpo, ie_limpa, razao_social.strip().upper(), nome_fantasia.strip().upper(), uf.strip().upper(), regime),
+                (
+                    cod, cnpj_limpo, razao_social.strip().upper(), nome_fantasia.strip().upper(), ie_limpa,
+                    uf.strip().upper(), regime, endereco.strip().upper(), municipio.strip().upper(),
+                    str(cod_mun_ibge or ""), cnae_principal.strip(), cnaes_secundarios.strip(),
+                    situacao_cadastral.strip().upper(), porte_empresa.strip().upper(), socios.strip().upper()
+                ),
             )
+        notificar_alteracao_banco(conn)
         conn.commit()
-    except sqlite3.IntegrityError:
-        raise ValueError(f"CNPJ {cnpj_limpo} já pertence a outra empresa.")
     finally:
         conn.close()
+
 
 def obter_empresa_ativa(codigo_interno):
     if not codigo_interno:
@@ -572,7 +604,7 @@ CODIGOS_AJUSTE_ICMS_SP = {
 }
 
 
-def _competencia_anterior(competencia_aaaa_mm):
+def competencia_anterior(competencia_aaaa_mm):
     ano, mes = map(int, competencia_aaaa_mm.split("-"))
     if mes == 1:
         return f"{ano - 1}-12"
@@ -580,45 +612,94 @@ def _competencia_anterior(competencia_aaaa_mm):
 
 def obter_dados_apuracao_mensal(empresa_cnpj, competencia_aaaa_mm, tributo):
     cnpj = limpar_numeros(empresa_cnpj)
-    comp_ant = _competencia_anterior(competencia_aaaa_mm)
+    comp_ant = competencia_anterior(competencia_aaaa_mm)
 
     conn = conectar()
     cur = conn.cursor()
+
+    emp = cur.execute("SELECT regime_tributario FROM empresas WHERE cnpj = ?", (cnpj,)).fetchone()
+    regime = emp["regime_tributario"] if emp else "Lucro Presumido"
+
+    # Define se este tributo é recolhido unificado no DAS (PGDAS-D)
+    modo_das = (regime == "Simples Nacional Puro") or (regime == "Simples Nacional Híbrido" and tributo == "PIS_COFINS")
+
+    # Segregação de receitas das saídas para PGDAS-D (Simples Puro / Híbrido) e exclusão ICMS da base
+    das_row = cur.execute(
+        """
+        SELECT COALESCE(SUM(it.v_prod), 0.0) AS receita_bruta,
+               COALESCE(SUM(CASE WHEN it.cfop_escriturado IN ('5405', '6404') OR it.cst_icms IN ('060', '500') THEN it.v_prod ELSE 0.0 END), 0.0) AS receita_st,
+               COALESCE(SUM(CASE WHEN it.cst_pis IN ('04', '06') THEN it.v_prod ELSE 0.0 END), 0.0) AS receita_mono
+        FROM notas_itens it
+        JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+        WHERE nf.empresa_cnpj = ? AND nf.tipo_operacao = 'SAIDA'
+          AND substr(nf.data_emissao, 1, 7) = ?
+          AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+        """,
+        (cnpj, competencia_aaaa_mm),
+    ).fetchone()
 
     ant = cur.execute(
         "SELECT saldo_credor_transportar, saldo_credor_cofins_transp FROM apuracoes_mensais WHERE empresa_cnpj = ? AND competencia = ? AND tributo = ?",
         (cnpj, comp_ant, tributo),
     ).fetchone()
-
     saldo_ant_1 = float(ant["saldo_credor_transportar"]) if ant else 0.0
     saldo_ant_2 = float(ant["saldo_credor_cofins_transp"]) if ant else 0.0
 
-    mov = cur.execute("""
-    SELECT
-        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_icms ELSE 0 END), 0) AS deb_icms,
-        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_icms ELSE 0 END), 0) AS cred_icms,
-        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_pis ELSE 0 END), 0) AS deb_pis,
-        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_pis ELSE 0 END), 0) AS cred_pis,
-        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_cofins ELSE 0 END), 0) AS deb_cofins,
-        COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_cofins ELSE 0 END), 0) AS cred_cofins
-    FROM notas_itens it
-    JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
-    WHERE nf.empresa_cnpj = ? AND substr(nf.data_emissao, 1, 7) = ?
-      AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
-    """, (cnpj, competencia_aaaa_mm)).fetchone()
+    mov_row = cur.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_icms ELSE 0 END), 0) AS deb_icms,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_icms ELSE 0 END), 0) AS cred_icms,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_pis ELSE 0 END), 0) AS deb_pis,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_pis ELSE 0 END), 0) AS cred_pis,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_cofins ELSE 0 END), 0) AS deb_cofins,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_cofins ELSE 0 END), 0) AS cred_cofins
+        FROM notas_itens it
+        JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+        WHERE nf.empresa_cnpj = ? AND substr(nf.data_emissao, 1, 7) = ?
+          AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+        """,
+        (cnpj, competencia_aaaa_mm),
+    ).fetchone()
+    mov = dict(mov_row)
 
-    salvo = cur.execute(
+    # Regra do Lucro Presumido: PIS/COFINS é Cumulativo (0,65% / 3,00%) -> SEM crédito pelas entradas
+    if regime == "Lucro Presumido" and tributo == "PIS_COFINS":
+        mov["cred_pis"] = 0.0
+        mov["cred_cofins"] = 0.0
+
+    ajustes = cur.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN tipo_ajuste = 'OUTRO_DEBITO' THEN valor ELSE 0 END), 0) AS outros_deb,
+            COALESCE(SUM(CASE WHEN tipo_ajuste = 'OUTRO_CREDITO' THEN valor ELSE 0 END), 0) AS outros_cred,
+            COALESCE(SUM(CASE WHEN tipo_ajuste = 'DEDUCAO' THEN valor ELSE 0 END), 0) AS deducoes
+        FROM apuracoes_ajustes
+        WHERE empresa_cnpj = ? AND competencia = ? AND tributo = ?
+        """,
+        (cnpj, competencia_aaaa_mm, tributo),
+    ).fetchone()
+
+    fechamento = cur.execute(
         "SELECT * FROM apuracoes_mensais WHERE empresa_cnpj = ? AND competencia = ? AND tributo = ?",
         (cnpj, competencia_aaaa_mm, tributo),
     ).fetchone()
-    conn.close()
 
+    conn.close()
+    res_fech = dict(fechamento) if fechamento else None
     return {
-        "salvo": dict(salvo) if salvo else None,
+        "regime": regime,
+        "modo_das": modo_das,
+        "das_info": dict(das_row),
+        "pgdas": calcular_das_lc123(cnpj, competencia_aaaa_mm),
         "saldo_ant_1": saldo_ant_1,
         "saldo_ant_2": saldo_ant_2,
-        "mov": dict(mov),
+        "mov": mov,
+        "ajustes": dict(ajustes),
+        "salvo": res_fech,
+        "fechamento": res_fech,
     }
+
 
 def salvar_fechamento_mensal(
     empresa_cnpj, competencia_aaaa_mm, tributo, usuario_id,
@@ -831,3 +912,90 @@ def definir_produtor_rural_sp(empresa_cnpj, doc_participante, marcar_sp, uf="SP"
     notificar_alteracao_banco(conn)
     conn.commit()
     conn.close()
+
+FAIXAS_LC123_ANEXO_I = [
+    (180000.00, 0.040, 0.00, 0.3400, 0.0276, 0.1274),
+    (360000.00, 0.073, 5940.00, 0.3400, 0.0276, 0.1274),
+    (720000.00, 0.095, 13860.00, 0.3350, 0.0276, 0.1274),
+    (1800000.00, 0.107, 22500.00, 0.3350, 0.0276, 0.1274),
+    (3600000.00, 0.143, 87300.00, 0.3350, 0.0276, 0.1274),
+    (4800000.00, 0.190, 378000.00, 0.0000, 0.0613, 0.2827),
+]
+
+def calcular_das_lc123(empresa_cnpj, competencia_aaaa_mm):
+    """Calcula a apuração do PGDAS-D conforme Lei Complementar nº 123/2006 (Anexo I)."""
+    cnpj = limpar_numeros(empresa_cnpj)
+    conn = conectar()
+
+    # Soma faturamento dos 12 meses anteriores à competência (RBT12)
+    rbt12_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(valor_total), 0.0) AS total_12m
+        FROM notas_fiscais
+        WHERE empresa_cnpj = ? AND tipo_operacao = 'SAIDA'
+          AND COALESCE(cod_sit, '00') NOT IN ('02', '03', '04', '05')
+          AND substr(data_emissao, 1, 7) < ?
+          AND substr(data_emissao, 1, 7) >= strftime('%Y-%m', date(? || '-01', '-12 months'))
+        """,
+        (cnpj, competencia_aaaa_mm, competencia_aaaa_mm),
+    ).fetchone()
+    rbt12 = float(rbt12_row["total_12m"] or 0.0)
+    rbt12_calc = rbt12 if rbt12 > 0 else 180000.00
+
+    # Receitas do mês atual segregadas
+    mes_row = conn.execute(
+        """
+        SELECT COALESCE(SUM(it.v_prod), 0.0) AS receita_bruta,
+               COALESCE(SUM(CASE WHEN it.cfop_escriturado IN ('5405', '6404') OR it.cst_icms IN ('060', '500') THEN it.v_prod ELSE 0.0 END), 0.0) AS receita_st,
+               COALESCE(SUM(CASE WHEN it.cst_pis IN ('04', '06') THEN it.v_prod ELSE 0.0 END), 0.0) AS receita_mono
+        FROM notas_itens it
+        JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+        WHERE nf.empresa_cnpj = ? AND nf.tipo_operacao = 'SAIDA'
+          AND substr(nf.data_emissao, 1, 7) = ?
+          AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05')
+        """,
+        (cnpj, competencia_aaaa_mm),
+    ).fetchone()
+    conn.close()
+
+    faixa_idx = 1
+    aliq_nom, deducao, part_icms, part_pis, part_cof = 0.04, 0.0, 0.34, 0.0276, 0.1274
+    for idx, (limite, a_n, ded, p_icms, p_pis, p_cof) in enumerate(FAIXAS_LC123_ANEXO_I, start=1):
+        if rbt12_calc <= limite:
+            faixa_idx = idx
+            aliq_nom, deducao, part_icms, part_pis, part_cof = a_n, ded, p_icms, p_pis, p_cof
+            break
+
+    aliq_efetiva = ((rbt12_calc * aliq_nom) - deducao) / rbt12_calc
+    rb = float(mes_row["receita_bruta"] or 0.0)
+    r_st = float(mes_row["receita_st"] or 0.0)
+    r_mono = float(mes_row["receita_mono"] or 0.0)
+
+    # Cálculo por parcela (LC 123/2006)
+    base_icms_das = max(0.0, rb - r_st)
+    base_pis_cof_das = max(0.0, rb - r_mono)
+
+    val_icms_das = round(base_icms_das * (aliq_efetiva * part_icms), 2)
+    val_pis_das = round(base_pis_cof_das * (aliq_efetiva * part_pis), 2)
+    val_cof_das = round(base_pis_cof_das * (aliq_efetiva * part_cof), 2)
+    part_federais_rest = max(0.0, 1.0 - (part_icms + part_pis + part_cof))
+    val_demais_das = round(rb * (aliq_efetiva * part_federais_rest), 2)
+
+    das_total = round(val_icms_das + val_pis_das + val_cof_das + val_demais_das, 2)
+    economia_segregacao = round((r_st * aliq_efetiva * part_icms) + (r_mono * aliq_efetiva * (part_pis + part_cof)), 2)
+
+    return {
+        "rbt12": rbt12_calc,
+        "faixa": faixa_idx,
+        "aliq_nominal_pct": round(aliq_nom * 100, 2),
+        "aliq_efetiva_pct": round(aliq_efetiva * 100, 4),
+        "receita_bruta": rb,
+        "receita_st": r_st,
+        "receita_mono": r_mono,
+        "icms_das": val_icms_das,
+        "pis_das": val_pis_das,
+        "cofins_das": val_cof_das,
+        "demais_das": val_demais_das,
+        "das_total": das_total,
+        "economia_segregacao": economia_segregacao,
+    }

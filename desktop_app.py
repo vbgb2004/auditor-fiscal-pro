@@ -4,6 +4,7 @@ import customtkinter as ctk
 import pandas as pd
 from auditor_regras import PERFIS_EMPRESA, executar_auditoria_entradas
 from banco import alterar_item_nota
+from consulta_cnpj import consultar_dados_cnpj
 
 
 from banco import (
@@ -15,6 +16,7 @@ from banco import (
 from importador_xml import importar_arquivos_upload
 from importador_sped import importar_sped_fiscal
 from ficha_nota import abrir_ficha_auditavel_nota
+from tela_difal_st import montar_tela_difal_st
 from tela_sped import montar_tela_gerar_sped
 from tela_relatorios import montar_tela_relatorios
 from tela_fechamento import montar_tela_fechamento
@@ -140,11 +142,11 @@ class AuditorFiscalERP(ctk.CTk):
             ("apuracao", "📊  Dashboard & Apuração"),
             ("importar", "📥  Importar XML / SPED"),
             ("notas", "🧾  Notas & Auditoria"),
-            ("relatorios", "📈  Relatórios Fiscais"),
-            ("fechamento", "🔒  Apurações Mensais"),
+            ("saneamento", "🤖  Saneamento Produtos (IA)"),
+            ("difal_st", "🚛  DIFAL & Antecip. ST"),
             ("produtor_rural", "🌾  Produtor Rural SP"),
-            ("saneamento", "🏷️  Saneamento Produtos"),
-            ("regras", "📚  Matriz de Regras"),
+            ("fechamento", "🔒  Apurações Mensais"),
+            ("relatorios", "📈  Relatórios Fiscais"),
             ("gerar_sped", "📤  Gerar Arquivos SPED"),
             ("cadastros", "📦  Produtos & Clientes"),
             ("empresas", "🏢  Cadastro Empresas"),
@@ -198,6 +200,7 @@ class AuditorFiscalERP(ctk.CTk):
             "apuracao": self._tela_apuracao,
             "importar": self._tela_importar,
             "notas": self._tela_notas,
+            "difal_st": lambda: montar_tela_difal_st(self.area_conteudo, self.empresa_ativa, self.combo_periodo.get(), self.usuario_logado["id"]),
             "produtor_rural": lambda: montar_tela_produtor_rural(self.area_conteudo, self.empresa_ativa, self.combo_periodo.get()),
             "relatorios": lambda: montar_tela_relatorios(self.area_conteudo, self.empresa_ativa),
             "fechamento": lambda: montar_tela_fechamento(self.area_conteudo, self.empresa_ativa, self.usuario_logado, self.combo_periodo.get()),
@@ -246,6 +249,15 @@ class AuditorFiscalERP(ctk.CTk):
             self.empresa_ativa = self.mapa_empresas[lista[0]]
             self._atualizar_periodos_disponiveis()
 
+    def _recarregar_combo_empresas(self):
+        conn = conectar()
+        empresas = [dict(r) for r in conn.execute("SELECT * FROM empresas ORDER BY codigo_interno").fetchall()]
+        conn.close()
+        if not empresas:
+            return
+        self.atualizar_tela_ativa()
+
+
     def _ao_trocar_empresa(self, escolha):
         self.empresa_ativa = self.mapa_empresas.get(escolha)
         self._atualizar_periodos_disponiveis()
@@ -268,66 +280,169 @@ class AuditorFiscalERP(ctk.CTk):
 
     def _tela_apuracao(self):
         if not self.empresa_ativa:
-            ctk.CTkLabel(self.area_conteudo, text="⚠️ Cadastre ou marque uma empresa no topo para iniciar.", font=("Arial", 16)).pack(pady=50)
+            ctk.CTkLabel(self.area_conteudo, text="⚠️ Selecione ou cadastre uma empresa no topo para começar.", font=("Arial", 16)).pack(pady=50)
             return
+
+        regime = self.empresa_ativa.get("regime_tributario", "Lucro Presumido")
         topo = ctk.CTkFrame(self.area_conteudo, fg_color="transparent")
         topo.pack(fill="x", pady=(0, 12))
-        ctk.CTkLabel(topo, text=f"Resumo de Apuração • {self.empresa_ativa['razao_social']}", font=("Arial", 20, "bold")).pack(side="left")
-        ctk.CTkButton(topo, text="📥 Exportar Resumo Excel (.xlsx)", fg_color="#2f855a", hover_color="#276749", command=self._exportar_excel_apuracao).pack(side="right")
+        ctk.CTkLabel(
+            topo,
+            text=f"Resumo de Apuração • {self.empresa_ativa['razao_social']}  [{regime}]",
+            font=("Arial", 18, "bold")
+        ).pack(side="left")
 
-        extra_sql, extra_params = self._filtro_sql_periodo()
+        comp = self.combo_periodo.get()
+        filtro_sql = "" if comp == "Todas" else " AND substr(nf.data_emissao, 1, 7) = ?"
+        params = [self.empresa_ativa["cnpj"]] if comp == "Todas" else [self.empresa_ativa["cnpj"], comp]
+
         conn = conectar()
-        rows = conn.execute(f"SELECT nf.tipo_operacao, it.cfop_escriturado, SUM(it.v_prod) AS v_prod, SUM(it.v_bc_icms) AS bc_icms, SUM(it.v_icms) AS v_icms, SUM(it.v_pis) AS v_pis, SUM(it.v_cofins) AS v_cofins FROM notas_itens it JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso WHERE nf.empresa_cnpj = ? {extra_sql} GROUP BY nf.tipo_operacao, it.cfop_escriturado ORDER BY nf.tipo_operacao, it.cfop_escriturado", [self.empresa_ativa['cnpj']] + extra_params).fetchall()
+        totais = conn.execute(f"""
+        SELECT
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_prod ELSE 0 END), 0) AS ent_prod,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_icms ELSE 0 END), 0) AS ent_icms,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_pis ELSE 0 END), 0) AS ent_pis,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'ENTRADA' THEN it.v_cofins ELSE 0 END), 0) AS ent_cofins,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_prod ELSE 0 END), 0) AS sai_prod,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_icms ELSE 0 END), 0) AS sai_icms,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_pis ELSE 0 END), 0) AS sai_pis,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' THEN it.v_cofins ELSE 0 END), 0) AS sai_cofins,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' AND (it.cfop_escriturado IN ('5405', '6404') OR it.cst_icms IN ('060', '500')) THEN it.v_prod ELSE 0 END), 0) AS sai_st_das,
+            COALESCE(SUM(CASE WHEN nf.tipo_operacao = 'SAIDA' AND it.cst_pis IN ('04', '06') THEN it.v_prod ELSE 0 END), 0) AS sai_mono_das
+        FROM notas_itens it
+        JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+        WHERE nf.empresa_cnpj = ? AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05') {filtro_sql}
+        """, params).fetchone()
+
+        linhas_cfop = conn.execute(f"""
+        SELECT nf.tipo_operacao, it.cfop_escriturado,
+               SUM(it.v_prod) AS v_contabil, SUM(it.v_bc_icms) AS v_bc,
+               SUM(it.v_icms) AS v_icms, SUM(it.v_pis) AS v_pis, SUM(it.v_cofins) AS v_cofins
+        FROM notas_itens it
+        JOIN notas_fiscais nf ON nf.chave_acesso = it.chave_acesso
+        WHERE nf.empresa_cnpj = ? AND COALESCE(nf.cod_sit, '00') NOT IN ('02', '03', '04', '05') {filtro_sql}
+        GROUP BY nf.tipo_operacao, it.cfop_escriturado
+        ORDER BY nf.tipo_operacao, it.cfop_escriturado
+        """, params).fetchall()
         conn.close()
 
-        tot_ent = sum(r['v_prod'] for r in rows if r['tipo_operacao'] == 'ENTRADA')
-        tot_sai = sum(r['v_prod'] for r in rows if r['tipo_operacao'] == 'SAIDA')
-        icms_cred = sum(r['v_icms'] for r in rows if r['tipo_operacao'] == 'ENTRADA')
-        icms_deb = sum(r['v_icms'] for r in rows if r['tipo_operacao'] == 'SAIDA')
-        pis_cof_sai = sum((r['v_pis'] + r['v_cofins']) for r in rows if r['tipo_operacao'] == 'SAIDA')
+        # Adaptação dos indicadores ao Regime Tributário da Empresa
+        if regime == "Simples Nacional Puro":
+            base_icms_das = max(0.0, totais["sai_prod"] - totais["sai_st_das"])
+            base_pis_das = max(0.0, totais["sai_prod"] - totais["sai_mono_das"])
+            card3_titulo = "BASE ICMS DAS (PGDAS-D)"
+            card3_valor = f"R$ {base_icms_das:,.2f}"
+            card3_sub = f"Abatido ST (5405): R$ {totais['sai_st_das']:,.2f}"
+            card3_cor = "#63b3ed"
+
+            card4_titulo = "BASE PIS/COFINS DAS"
+            card4_valor = f"R$ {base_pis_das:,.2f}"
+            card4_sub = f"Abatido Monof./Zero: R$ {totais['sai_mono_das']:,.2f}"
+            card4_cor = "#63b3ed"
+            sub_ent = "Sem crédito ICMS (Simples Puro)"
+            sub_sai = "Receita Bruta p/ DAS"
+
+        elif regime == "Simples Nacional Híbrido":
+            saldo_icms = totais["sai_icms"] - totais["ent_icms"]
+            base_pis_das = max(0.0, totais["sai_prod"] - totais["sai_mono_das"])
+            card3_titulo = "APURAÇÃO ICMS (RPA)"
+            card3_valor = f"R$ {abs(saldo_icms):,.2f}"
+            card3_sub = "ICMS a Recolher (Fora DAS)" if saldo_icms >= 0 else "Saldo Credor ICMS"
+            card3_cor = "#fc8181" if saldo_icms > 0 else "#68d391"
+
+            card4_titulo = "BASE PIS/COFINS DAS"
+            card4_valor = f"R$ {base_pis_das:,.2f}"
+            card4_sub = f"Unificado DAS | Abat.: R$ {totais['sai_mono_das']:,.2f}"
+            card4_cor = "#63b3ed"
+            sub_ent = f"Crédito ICMS: R$ {totais['ent_icms']:,.2f}"
+            sub_sai = f"Débito ICMS: R$ {totais['sai_icms']:,.2f}"
+
+        elif regime == "Lucro Presumido":
+            saldo_icms = totais["sai_icms"] - totais["ent_icms"]
+            pis_cof_cumulativo = totais["sai_pis"] + totais["sai_cofins"]
+            card3_titulo = "APURAÇÃO ICMS (RPA)"
+            card3_valor = f"R$ {abs(saldo_icms):,.2f}"
+            card3_sub = "ICMS a Recolher" if saldo_icms >= 0 else "Saldo Credor ICMS"
+            card3_cor = "#fc8181" if saldo_icms > 0 else "#68d391"
+
+            card4_titulo = "PIS + COFINS (CUMULATIVO)"
+            card4_valor = f"R$ {pis_cof_cumulativo:,.2f}"
+            card4_sub = "0,65% / 3,00% (Sem crédito entrada)"
+            card4_cor = "#f6ad55"
+            sub_ent = f"Crédito ICMS: R$ {totais['ent_icms']:,.2f}"
+            sub_sai = f"Débito ICMS: R$ {totais['sai_icms']:,.2f}"
+
+        else:  # Lucro Real
+            saldo_icms = totais["sai_icms"] - totais["ent_icms"]
+            pis_liq = max(0.0, totais["sai_pis"] - totais["ent_pis"])
+            cof_liq = max(0.0, totais["sai_cofins"] - totais["ent_cofins"])
+            card3_titulo = "APURAÇÃO ICMS (RPA)"
+            card3_valor = f"R$ {abs(saldo_icms):,.2f}"
+            card3_sub = "ICMS a Recolher" if saldo_icms >= 0 else "Saldo Credor ICMS"
+            card3_cor = "#fc8181" if saldo_icms > 0 else "#68d391"
+
+            card4_titulo = "PIS + COFINS (NÃO CUMUL.)"
+            card4_valor = f"R$ {(pis_liq + cof_liq):,.2f}"
+            card4_sub = f"Déb. R$ {(totais['sai_pis']+totais['sai_cofins']):,.2f} (-) Créd. R$ {(totais['ent_pis']+totais['ent_cofins']):,.2f}"
+            card4_cor = "#f6ad55"
+            sub_ent = f"Crédito ICMS: R$ {totais['ent_icms']:,.2f}"
+            sub_sai = f"Débito ICMS: R$ {totais['sai_icms']:,.2f}"
 
         cards = ctk.CTkFrame(self.area_conteudo, fg_color="transparent")
-        cards.pack(fill="x", pady=6)
-        self._criar_card(cards, "ENTRADAS (COMPRAS)", f"R$ {tot_ent:,.2f}", f"Crédito ICMS: R$ {icms_cred:,.2f}", "#2b6cb0")
-        self._criar_card(cards, "SAÍDAS (VENDAS)", f"R$ {tot_sai:,.2f}", f"Débito ICMS: R$ {icms_deb:,.2f}", "#2f855a")
-        saldo_icms = icms_deb - icms_cred
-        self._criar_card(cards, "APURAÇÃO ICMS", f"R$ {abs(saldo_icms):,.2f}", "ICMS a Recolher" if saldo_icms >= 0 else "Saldo Credor ICMS", "#b7791f")
-        self._criar_card(cards, "PIS + COFINS (SAÍDAS)", f"R$ {pis_cof_sai:,.2f}", "Apuração sobre faturamento", "#805ad5")
+        cards.pack(fill="x", pady=(0, 14))
+        cards.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
-        ctk.CTkLabel(self.area_conteudo, text="Demonstrativo por CFOP (Entradas e Saídas)", font=("Arial", 14, "bold")).pack(anchor="w", pady=(14, 6))
-        cols = ("op", "cfop", "v_prod", "bc_icms", "v_icms", "v_pis", "v_cofins")
-        tree = ttk.Treeview(self.area_conteudo, columns=cols, show="headings")
-        for c, h in zip(cols, ["Operação", "CFOP", "Valor Contábil", "Base ICMS", "Valor ICMS", "Valor PIS", "Valor COFINS"]):
+        def criar_card(col, titulo, valor, sub, cor):
+            c = ctk.CTkFrame(cards, fg_color="#1e2022", corner_radius=10, border_width=1, border_color="#2f3237")
+            c.grid(row=0, column=col, padx=6, sticky="nsew")
+            ctk.CTkLabel(c, text=titulo, font=("Arial", 11, "bold"), text_color="gray70").pack(anchor="w", padx=14, pady=(10, 2))
+            ctk.CTkLabel(c, text=valor, font=("Arial", 18, "bold"), text_color=cor).pack(anchor="w", padx=14, pady=2)
+            ctk.CTkLabel(c, text=sub, font=("Arial", 11), text_color="gray60").pack(anchor="w", padx=14, pady=(0, 10))
+
+        criar_card(0, "ENTRADAS (COMPRAS)", f"R$ {totais['ent_prod']:,.2f}", sub_ent, "#63b3ed")
+        criar_card(1, "SAÍDAS (VENDAS)", f"R$ {totais['sai_prod']:,.2f}", sub_sai, "#68d391")
+        criar_card(2, card3_titulo, card3_valor, card3_sub, card3_cor)
+        criar_card(3, card4_titulo, card4_valor, card4_sub, card4_cor)
+
+        def exportar_resumo_excel():
+            arq = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile=f"Apuracao_{self.empresa_ativa['cnpj']}.xlsx")
+            if arq:
+                df = pd.DataFrame([dict(r) for r in linhas_cfop])
+                df.to_excel(arq, index=False)
+                messagebox.showinfo("Exportado", "Planilha de apuração salva com sucesso!")
+
+        ctk.CTkButton(topo, text="📊 Exportar Resumo Excel (.xlsx)", fg_color="#2f855a", command=exportar_resumo_excel).pack(side="right")
+
+        ctk.CTkLabel(self.area_conteudo, text=f"Demonstrativo por CFOP (Entradas e Saídas) • Regime: {regime}", font=("Arial", 14, "bold")).pack(anchor="w", pady=(6, 6))
+
+        cols = ("op", "cfop", "v_contabil", "v_bc", "v_icms", "v_pis", "v_cofins")
+        tree = ttk.Treeview(self.area_conteudo, columns=cols, show="headings", height=13)
+        headers = ["Operação", "CFOP", "Valor Contábil", "Base ICMS", "Valor ICMS", "Valor PIS", "Valor COFINS"]
+        for c, h in zip(cols, headers):
             tree.heading(c, text=h)
-            tree.column(c, width=155, anchor="center")
+            tree.column(c, width=140, anchor="center")
         tree.pack(fill="both", expand=True)
 
-        self.dados_apuracao_atual = []
-        for r in rows:
-            tree.insert("", "end", values=(r['tipo_operacao'], r['cfop_escriturado'], f"{r['v_prod']:.2f}", f"{r['bc_icms']:.2f}", f"{r['v_icms']:.2f}", f"{r['v_pis']:.2f}", f"{r['v_cofins']:.2f}"))
-            self.dados_apuracao_atual.append(dict(r))
-
-    def _criar_card(self, parent, titulo, valor_principal, subtitulo, cor_borda):
-        card = ctk.CTkFrame(parent, fg_color="#1e2022", corner_radius=12, border_width=2, border_color=cor_borda)
-        card.pack(side="left", fill="x", expand=True, padx=6)
-        ctk.CTkLabel(card, text=titulo, font=("Arial", 11, "bold"), text_color="gray").pack(anchor="w", padx=14, pady=(10, 2))
-        ctk.CTkLabel(card, text=valor_principal, font=("Arial", 20, "bold")).pack(anchor="w", padx=14, pady=2)
-        ctk.CTkLabel(card, text=subtitulo, font=("Arial", 11), text_color="#a0aec0").pack(anchor="w", padx=14, pady=(2, 10))
-
-    def _exportar_excel_apuracao(self):
-        if not getattr(self, "dados_apuracao_atual", None):
-            messagebox.showwarning("Aviso", "Não há dados na tela para exportar.")
-            return
-        caminho = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile=f"Apuracao_{self.empresa_ativa['cnpj']}.xlsx", filetypes=[("Planilha Excel", "*.xlsx")])
-        if caminho:
-            pd.DataFrame(self.dados_apuracao_atual).to_excel(caminho, index=False)
-            messagebox.showinfo("Exportado", f"Planilha salva em:\n{caminho}")
+        for r in linhas_cfop:
+            tree.insert("", "end", values=(
+                r["tipo_operacao"], r["cfop_escriturado"],
+                f"{r['v_contabil']:.2f}", f"{r['v_bc']:.2f}",
+                f"{r['v_icms']:.2f}", f"{r['v_pis']:.2f}", f"{r['v_cofins']:.2f}"
+            ))
 
     def _tela_importar(self):
         if not self.empresa_ativa:
             ctk.CTkLabel(self.area_conteudo, text="🔒 BLOQUEADO: Selecione uma empresa no topo antes de importar.", font=("Arial", 16, "bold"), text_color="#fc8181").pack(pady=50)
             return
         ctk.CTkLabel(self.area_conteudo, text="Central de Importação Fiscal", font=("Arial", 20, "bold")).pack(anchor="w", pady=(0, 12))
+        self.chk_per_xml = ctk.CTkCheckBox(
+            self.area_conteudo,
+            text="📅 Importar apenas notas da competência selecionada no topo (desmarcado = importa qualquer data)",
+            font=("Arial", 12)
+        )
+        self.chk_per_xml.deselect()
+        self.chk_per_xml.pack(anchor="w", pady=(0, 6))
+
         grid = ctk.CTkFrame(self.area_conteudo, fg_color="transparent")
         grid.pack(fill="x", pady=6)
 
@@ -368,12 +483,17 @@ class AuditorFiscalERP(ctk.CTk):
             return
         arqs = [open(c, "rb") for c in caminhos]
         try:
-            imp, dup, ign, logs = importar_arquivos_upload(arqs, self.empresa_ativa['codigo_interno'], self.usuario_logado['id'], tipo, verificar)
+            comp_f = self.combo_periodo.get() if getattr(self, "chk_per_xml", None) and self.chk_per_xml.get() else None
+            imp, ign, dup, logs = importar_arquivos_upload(
+                arqs, self.empresa_ativa["codigo_interno"], self.usuario_logado["id"],
+                tipo_desejado=tipo, verificar_xml=verificar, competencia_filtro=comp_f
+            )
             self.txt_log.insert("end", f"\n>>> [{tipo}] Importados: {imp} | Duplicados: {dup} | Ignorados: {ign}\n")
             for l in logs:
-                self.txt_log.insert("end", f"    {l}\n")
+                self.txt_log.insert("end", f"  {l}\n")
             self._atualizar_periodos_disponiveis()
-            messagebox.showinfo("Concluído", f"Importação ({tipo}) finalizada!\nImportados: {imp} | Ignorados: {ign}")
+            messagebox.showinfo("Concluído", f"Importação ({tipo}) finalizada!\nImportados: {imp} | Duplicados: {dup} | Ignorados: {ign}")
+
         finally:
             for a in arqs:
                 a.close()
@@ -540,7 +660,11 @@ class AuditorFiscalERP(ctk.CTk):
             ).pack(anchor="w", padx=14, pady=(0, 10))
 
             cols_d = ("iid", "id", "nf", "emissao", "prod", "ncm", "cfop_at", "cfop_sug", "icms_ind", "motivo")
-            tree_d = ttk.Treeview(pop, columns=cols_d, show="headings", displaycolumns=("id", "nf", "emissao", "prod", "ncm", "cfop_at", "cfop_sug", "icms_ind", "motivo"))
+            tree_d = ttk.Treeview(
+                pop, columns=cols_d, show="headings", selectmode="extended",
+                displaycolumns=("id", "nf", "emissao", "prod", "ncm", "cfop_at", "cfop_sug", "icms_ind", "motivo")
+            )
+
             headers_d = ["IID", "ID Item", "NF", "Emissão", "Produto", "NCM", "CFOP Atual", "CFOP Sug.", "Créd. Indevido", "Regra Fiscal / Inconsistência"]
             widths_d = [0, 55, 65, 85, 200, 75, 75, 75, 100, 380]
             for c, h, w in zip(cols_d, headers_d, widths_d):
@@ -586,6 +710,16 @@ class AuditorFiscalERP(ctk.CTk):
             btns_pop.pack(fill="x", padx=14, pady=10)
             ctk.CTkButton(btns_pop, text="⚡ Corrigir Selecionados (Glosar Crédito / Abrir Nota Vazia)",
                           fg_color="#2f855a", height=36, command=corrigir_selecionados).pack(side="left")
+            def selecionar_todos_divs():
+                todos = tree_d.get_children()
+                tree_d.selection_set(todos)
+                tree_d.focus_set()
+
+            ctk.CTkButton(
+                btns_pop, text="☑️ Selecionar Todos", fg_color="#2b6cb0", height=36, width=150,
+                command=selecionar_todos_divs
+            ).pack(side="left", padx=(8, 0))
+
             ctk.CTkLabel(btns_pop, text="💡 Dica: Segure Ctrl ou Shift para selecionar vários itens.", text_color="gray").pack(side="right")
 
             self._destacar_modal(pop)
@@ -835,65 +969,181 @@ class AuditorFiscalERP(ctk.CTk):
         conn.close()
 
     def _tela_empresas(self):
-        ctk.CTkLabel(self.area_conteudo, text="Cadastro Manual de Empresas", font=("Arial", 20, "bold")).pack(anchor="w", pady=(0, 12))
-        form = ctk.CTkFrame(self.area_conteudo, fg_color="#1e2022", corner_radius=12)
-        form.pack(fill="x", pady=6, padx=4)
-        ctk.CTkLabel(form, text="Código Interno*:").grid(row=0, column=0, padx=14, pady=12, sticky="e")
-        e_cod = ctk.CTkEntry(form, width=120)
-        e_cod.grid(row=0, column=1, padx=8, pady=12, sticky="w")
-        ctk.CTkLabel(form, text="CNPJ*:").grid(row=0, column=2, padx=14, pady=12, sticky="e")
-        e_cnpj = ctk.CTkEntry(form, width=220)
-        e_cnpj.grid(row=0, column=3, padx=8, pady=12, sticky="w")
-        ctk.CTkLabel(form, text="Razão Social*:").grid(row=1, column=0, padx=14, pady=10, sticky="e")
+        ctk.CTkLabel(self.area_conteudo, text="🏢 Cadastro & Consulta Receita / CNPJá de Empresas", font=("Arial", 20, "bold")).pack(anchor="w", pady=(0, 8))
+
+        form = ctk.CTkFrame(self.area_conteudo, fg_color="#1e2022", corner_radius=10)
+        form.pack(fill="x", pady=(0, 10))
+
+        ctk.CTkLabel(form, text="Código Interno*:").grid(row=0, column=0, padx=14, pady=8, sticky="e")
+        e_cod = ctk.CTkEntry(form, width=110)
+        e_cod.grid(row=0, column=1, padx=8, pady=8, sticky="w")
+
+        ctk.CTkLabel(form, text="CNPJ*:").grid(row=0, column=2, padx=14, pady=8, sticky="e")
+        e_cnpj = ctk.CTkEntry(form, width=210)
+        e_cnpj.grid(row=0, column=3, padx=8, pady=8, sticky="w")
+
+        ctk.CTkLabel(form, text="Razão Social*:").grid(row=1, column=0, padx=14, pady=8, sticky="e")
         e_razao = ctk.CTkEntry(form, width=320)
-        e_razao.grid(row=1, column=1, padx=8, pady=10, sticky="w")
-        ctk.CTkLabel(form, text="Nome Fantasia:").grid(row=1, column=2, padx=14, pady=10, sticky="e")
-        e_fant = ctk.CTkEntry(form, width=220)
-        e_fant.grid(row=1, column=3, padx=8, pady=10, sticky="w")
-        ctk.CTkLabel(form, text="Inscr. Estadual:").grid(row=2, column=0, padx=14, pady=10, sticky="e")
+        e_razao.grid(row=1, column=1, padx=8, pady=8, sticky="w")
+
+        ctk.CTkLabel(form, text="Nome Fantasia:").grid(row=1, column=2, padx=14, pady=8, sticky="e")
+        e_fant = ctk.CTkEntry(form, width=280)
+        e_fant.grid(row=1, column=3, padx=8, pady=8, sticky="w")
+
+        ctk.CTkLabel(form, text="Inscr. Estadual:").grid(row=2, column=0, padx=14, pady=8, sticky="e")
         e_ie = ctk.CTkEntry(form, width=180)
-        e_ie.grid(row=2, column=1, padx=8, pady=10, sticky="w")
-        ctk.CTkLabel(form, text="UF / Regime:").grid(row=2, column=2, padx=14, pady=10, sticky="e")
+        e_ie.grid(row=2, column=1, padx=8, pady=8, sticky="w")
+
+        ctk.CTkLabel(form, text="UF / Regime:").grid(row=2, column=2, padx=14, pady=8, sticky="e")
         box = ctk.CTkFrame(form, fg_color="transparent")
-        box.grid(row=2, column=3, padx=8, pady=10, sticky="w")
-        cmb_uf = ctk.CTkComboBox(box, width=80, values=["SP", "MG", "RJ", "PR", "SC", "RS", "ES", "BA", "GO", "MT", "MS", "DF"])
+        box.grid(row=2, column=3, padx=8, pady=8, sticky="w")
+        cmb_uf = ctk.CTkComboBox(box, width=75, values=["SP", "MG", "RJ", "PR", "SC", "RS", "ES", "BA", "GO", "MT", "MS", "DF"])
         cmb_uf.pack(side="left", padx=(0, 8))
-        cmb_reg = ctk.CTkComboBox(box, width=160, values=["Lucro Presumido", "Lucro Real", "Simples Nacional"])
+        cmb_reg = ctk.CTkComboBox(box, width=195, values=["Simples Nacional Puro", "Simples Nacional Híbrido", "Lucro Presumido", "Lucro Real"])
         cmb_reg.pack(side="left")
+
+        ctk.CTkLabel(form, text="Endereço Completo:").grid(row=3, column=0, padx=14, pady=8, sticky="e")
+        e_end = ctk.CTkEntry(form, width=700)
+        e_end.grid(row=3, column=1, columnspan=4, padx=8, pady=8, sticky="w")
+
+        # ======================================================================
+        # ABAS INFERIORES: EMPRESAS | CNAE PRINCIPAL & SECUNDÁRIOS | QSA & DADOS
+        # ======================================================================
+        tabs_emp = ctk.CTkTabview(self.area_conteudo)
+        tabs_emp.pack(fill="both", expand=True)
+        tab_lista = tabs_emp.add("🏢 Empresas Cadastradas")
+        tab_cnae = tabs_emp.add("📋 CNAE Principal & Secundários")
+        tab_ficha = tabs_emp.add("📑 Situação Cadastral, Porte & Sócios (QSA)")
+
+        # --- ABA 2: CNAE PRINCIPAL & SECUNDÁRIOS ---
+        ctk.CTkLabel(tab_cnae, text="CNAE Principal (Atividade Econômica Primária):", font=("Arial", 12, "bold"), text_color="#63b3ed").pack(anchor="w", padx=12, pady=(8, 4))
+        e_cnae_princ = ctk.CTkEntry(tab_cnae, width=880)
+        e_cnae_princ.pack(fill="x", padx=12, pady=(0, 10))
+
+        ctk.CTkLabel(tab_cnae, text="CNAEs Secundários (Atividades Econômicas Secundárias):", font=("Arial", 12, "bold"), text_color="#68d391").pack(anchor="w", padx=12, pady=(2, 4))
+        txt_cnaes_sec = ctk.CTkTextbox(tab_cnae, height=130, font=("Arial", 12))
+        txt_cnaes_sec.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        # --- ABA 3: SITUAÇÃO, PORTE, MUNICÍPIO IBGE & SÓCIOS ---
+        frm_det = ctk.CTkFrame(tab_ficha, fg_color="transparent")
+        frm_det.pack(fill="x", padx=12, pady=8)
+
+        ctk.CTkLabel(frm_det, text="Situação Cadastral:").grid(row=0, column=0, padx=8, pady=6, sticky="e")
+        e_sit_cad = ctk.CTkEntry(frm_det, width=160)
+        e_sit_cad.grid(row=0, column=1, padx=8, pady=6, sticky="w")
+
+        ctk.CTkLabel(frm_det, text="Porte Empresa:").grid(row=0, column=2, padx=8, pady=6, sticky="e")
+        e_porte = ctk.CTkEntry(frm_det, width=200)
+        e_porte.grid(row=0, column=3, padx=8, pady=6, sticky="w")
+
+        ctk.CTkLabel(frm_det, text="Município / IBGE:").grid(row=0, column=4, padx=8, pady=6, sticky="e")
+        e_mun_ibge = ctk.CTkEntry(frm_det, width=220)
+        e_mun_ibge.grid(row=0, column=5, padx=8, pady=6, sticky="w")
+
+        ctk.CTkLabel(tab_ficha, text="Quadro Societário (Sócios e Administradores - QSA):", font=("Arial", 12, "bold"), text_color="#f6ad55").pack(anchor="w", padx=12, pady=(6, 4))
+        txt_socios = ctk.CTkTextbox(tab_ficha, height=100, font=("Arial", 12))
+        txt_socios.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        # --- ABA 1: TABELA DE EMPRESAS CADASTRADAS ---
+        cols = ("cod", "cnpj", "ie", "razao", "fantasia", "uf", "regime", "cnae")
+        tree = ttk.Treeview(tab_lista, columns=cols, show="headings", height=8)
+        for c, h, w in zip(cols, ["Cód.", "CNPJ", "Inscr. Estadual", "Razão Social", "Nome Fantasia", "UF", "Regime", "CNAE Principal"], [55, 130, 110, 250, 180, 45, 165, 220]):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor="center" if c in ("cod", "cnpj", "ie", "uf") else "w")
+        tree.pack(fill="both", expand=True, padx=8, pady=8)
+
+        def carregar_lista():
+            for i in tree.get_children():
+                tree.delete(i)
+            conn = conectar()
+            rows = conn.execute("SELECT * FROM empresas ORDER BY codigo_interno").fetchall()
+            conn.close()
+            for r in rows:
+                d = dict(r)
+                tree.insert("", "end", values=(
+                    d["codigo_interno"], d["cnpj"], d.get("inscricao_estadual", ""),
+                    d["razao_social"], d.get("nome_fantasia", ""), d.get("uf", "SP"),
+                    d.get("regime_tributario", ""), d.get("cnae_principal", "")
+                ))
+
+        def ao_clicar_empresa(_event):
+            sel = tree.selection()
+            if not sel:
+                return
+            cod_sel = tree.item(sel[0])["values"][0]
+            conn = conectar()
+            row = conn.execute("SELECT * FROM empresas WHERE codigo_interno = ?", (cod_sel,)).fetchone()
+            conn.close()
+            if not row:
+                return
+            d = dict(row)
+            e_cod.delete(0, "end"); e_cod.insert(0, str(d["codigo_interno"]))
+            e_cnpj.delete(0, "end"); e_cnpj.insert(0, d.get("cnpj", ""))
+            e_razao.delete(0, "end"); e_razao.insert(0, d.get("razao_social", ""))
+            e_fant.delete(0, "end"); e_fant.insert(0, d.get("nome_fantasia", ""))
+            e_ie.delete(0, "end"); e_ie.insert(0, d.get("inscricao_estadual", ""))
+            cmb_uf.set(d.get("uf") or "SP")
+            cmb_reg.set(d.get("regime_tributario") or "Lucro Presumido")
+            e_end.delete(0, "end"); e_end.insert(0, d.get("endereco", ""))
+            e_cnae_princ.delete(0, "end"); e_cnae_princ.insert(0, d.get("cnae_principal", ""))
+            txt_cnaes_sec.delete("1.0", "end"); txt_cnaes_sec.insert("1.0", d.get("cnaes_secundarios", ""))
+            e_sit_cad.delete(0, "end"); e_sit_cad.insert(0, d.get("situacao_cadastral", ""))
+            e_porte.delete(0, "end"); e_porte.insert(0, d.get("porte_empresa", ""))
+            e_mun_ibge.delete(0, "end"); e_mun_ibge.insert(0, f"{d.get('municipio', '')} ({d.get('cod_mun_ibge', '')})".strip(" ()"))
+            txt_socios.delete("1.0", "end"); txt_socios.insert("1.0", d.get("socios", ""))
+
+        tree.bind("<<TreeviewSelect>>", ao_clicar_empresa)
+
+        def buscar_cnpj_receita():
+            try:
+                info = consultar_dados_cnpj(e_cnpj.get())
+                e_razao.delete(0, "end"); e_razao.insert(0, info["razao_social"])
+                e_fant.delete(0, "end"); e_fant.insert(0, info["nome_fantasia"])
+                e_ie.delete(0, "end")
+                if info.get("ie"):
+                    e_ie.insert(0, info["ie"])
+                cmb_uf.set(info["uf"])
+                cmb_reg.set(info["regime_sugerido"])
+                e_end.delete(0, "end"); e_end.insert(0, info["endereco"])
+                e_cnae_princ.delete(0, "end"); e_cnae_princ.insert(0, info["cnae_principal"])
+                txt_cnaes_sec.delete("1.0", "end"); txt_cnaes_sec.insert("1.0", info["cnaes_secundarios"])
+                e_sit_cad.delete(0, "end"); e_sit_cad.insert(0, info["situacao"])
+                e_porte.delete(0, "end"); e_porte.insert(0, info["porte"])
+                e_mun_ibge.delete(0, "end"); e_mun_ibge.insert(0, f"{info['municipio']} ({info['cod_mun_ibge']})".strip(" ()"))
+                txt_socios.delete("1.0", "end"); txt_socios.insert("1.0", info["socios"])
+                self.update_idletasks()
+                tabs_emp.set("📋 CNAE Principal & Secundários")
+                messagebox.showinfo(
+                    f"Consulta {info['fonte']}",
+                    f"Cadastro preenchido!\nSituação: {info['situacao']}\nIE: {info.get('ie') or 'Não retornada'}\nRegime Sugerido: {info['regime_sugerido']}"
+                )
+            except Exception as ex:
+                messagebox.showerror("Consulta CNPJ", str(ex))
 
         def salvar():
             try:
-                cadastrar_empresa(e_cod.get(), e_cnpj.get(), e_razao.get(), e_fant.get(), e_ie.get(), cmb_uf.get(), cmb_reg.get())
-                self._carregar_empresas()
-                self.atualizar_tela_ativa()
-                messagebox.showinfo("Sucesso", "Empresa cadastrada e selecionada no topo!")
+                mun_raw = e_mun_ibge.get()
+                mun_nome = mun_raw.split("(")[0].strip()
+                cod_ibge = mun_raw.split("(")[1].replace(")", "").strip() if "(" in mun_raw else ""
+                cadastrar_empresa(
+                    e_cod.get(), e_cnpj.get(), e_razao.get(), e_fant.get(),
+                    e_ie.get(), cmb_uf.get(), cmb_reg.get(),
+                    endereco=e_end.get(), municipio=mun_nome, cod_mun_ibge=cod_ibge,
+                    cnae_principal=e_cnae_princ.get(),
+                    cnaes_secundarios=txt_cnaes_sec.get("1.0", "end").strip(),
+                    situacao_cadastral=e_sit_cad.get(),
+                    porte_empresa=e_porte.get(),
+                    socios=txt_socios.get("1.0", "end").strip(),
+                )
+                carregar_lista()
+                self._recarregar_combo_empresas()
+                messagebox.showinfo("Sucesso", "Empresa e ficha cadastral completa salvas!")
             except Exception as ex:
                 messagebox.showerror("Erro", str(ex))
 
-        ctk.CTkButton(form, text="💾 Salvar Empresa", height=38, width=220, command=salvar).grid(row=3, column=0, columnspan=4, pady=18)
-        cols = ("cod", "cnpj", "ie", "razao", "fantasia", "uf", "regime")
-        tree_e = ttk.Treeview(self.area_conteudo, columns=cols, show="headings", height=7)
-        for c, h, w in zip(cols, ["Cód.", "CNPJ", "Inscr. Estadual", "Razão Social", "Nome Fantasia", "UF", "Regime"], [60, 140, 130, 280, 180, 55, 140]):
-            tree_e.heading(c, text=h)
-            tree_e.column(c, width=w, anchor="center")
-        tree_e.pack(fill="both", expand=True)
-        def preencher_empresa(_event):
-            sel = tree_e.selection()
-            if not sel:
-                return
-            v = tree_e.item(sel[0])["values"]
-            for ent, val in ((e_cod, v[0]), (e_cnpj, v[1]), (e_ie, v[2]), (e_razao, v[3]), (e_fant, v[4])):
-                ent.delete(0, "end")
-                ent.insert(0, "" if val is None else str(val))
-            cmb_uf.set(str(v[5]))
-            cmb_reg.set(str(v[6]))
-
-        tree_e.bind("<<TreeviewSelect>>", preencher_empresa)
-
-        conn = conectar()
-        for emp in conn.execute("SELECT * FROM empresas ORDER BY codigo_interno").fetchall():
-            tree_e.insert("", "end", values=(emp['codigo_interno'], emp['cnpj'], emp['inscricao_estadual'], emp['razao_social'], emp['nome_fantasia'], emp['uf'], emp['regime_tributario']))
-        conn.close()
+        ctk.CTkButton(form, text="🔍 Buscar CNPJ (CNPJá)", width=155, fg_color="#2b6cb0", command=buscar_cnpj_receita).grid(row=0, column=4, padx=10, pady=8)
+        ctk.CTkButton(form, text="💾 Salvar Empresa", width=220, fg_color="#2f855a", command=salvar).grid(row=4, column=0, columnspan=5, pady=(4, 12))
+        carregar_lista()
 
 
 if __name__ == "__main__":
